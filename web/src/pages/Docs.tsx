@@ -69,13 +69,12 @@ export default function Docs(): JSX.Element {
       options.useLatest ? 'latest' : displayVersion?.name ?? 'latest',
       pageRef.current,
       hashRef.current,
-      options.hideUi,
-      searchParams
+      options.hideUi
     )
   }
 
   const updateUrl = (newProject: string, newVersion: string, hideUi: boolean): void => {
-    window.history.pushState(null, '', buildBrowserUrl(newProject, newVersion, pageRef.current, hashRef.current, hideUi, searchParams))
+    window.history.pushState(null, '', buildBrowserUrl(newProject, newVersion, pageRef.current, hashRef.current, hideUi))
   }
 
   useEffect(() => {

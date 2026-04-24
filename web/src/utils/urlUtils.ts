@@ -3,15 +3,12 @@ export const buildBrowserUrl = (
   version: string,
   page: string,
   hash: string,
-  hideUi: boolean,
-  existingSearchParams?: URLSearchParams
+  hideUi: boolean
 ): string => {
-  const searchParams = new URLSearchParams(existingSearchParams)
+  const searchParams = new URLSearchParams()
 
   if (hideUi) {
     searchParams.set('hide-ui', '')
-  } else {
-    searchParams.delete('hide-ui')
   }
 
   const queryString = searchParams.toString()

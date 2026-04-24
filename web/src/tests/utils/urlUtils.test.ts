@@ -47,76 +47,56 @@ describe('buildBrowserUrl', () => {
     })
   })
 
-  describe('带 query 参数的页面', () => {
-    test('应该保留现有的 query 参数', () => {
-      const existingParams = new URLSearchParams('utm_source=email&referrer=github')
+  describe('分享链接不应该包含追踪类参数', () => {
+    test('当 hideUi 为 false 时，不应该包含任何 query 参数', () => {
       const result = buildBrowserUrl(
         'my-project',
         '1.0.0',
         'docs/intro',
         '',
-        false,
-        existingParams
+        false
       )
-      expect(result).toContain('utm_source=email')
-      expect(result).toContain('referrer=github')
+      expect(result).not.toContain('?')
+      expect(result).not.toContain('utm_source')
+      expect(result).not.toContain('referrer')
     })
 
-    test('当 hideUi 为 true 时，应该保留现有参数并添加 hide-ui', () => {
-      const existingParams = new URLSearchParams('utm_source=email')
+    test('当 hideUi 为 true 时，只应该包含 hide-ui 参数', () => {
       const result = buildBrowserUrl(
         'my-project',
         '1.0.0',
         'docs/intro',
         '',
-        true,
-        existingParams
+        true
       )
-      expect(result).toContain('utm_source=email')
       expect(result).toContain('hide-ui=')
+      expect(result).not.toContain('utm_source')
+      expect(result).not.toContain('referrer')
+      expect(result).not.toContain('&')
     })
 
-    test('当 hideUi 为 false 时，应该移除现有的 hide-ui 参数', () => {
-      const existingParams = new URLSearchParams('hide-ui=&utm_source=email')
+    test('应该保留 hash（页面内容的一部分）', () => {
       const result = buildBrowserUrl(
         'my-project',
         '1.0.0',
         'docs/intro',
-        '',
-        false,
-        existingParams
+        '#section-heading',
+        false
       )
-      expect(result).toContain('utm_source=email')
-      expect(result).not.toContain('hide-ui')
+      expect(result).toContain('#section-heading')
     })
 
-    test('当 hideUi 为 true 时，应该覆盖现有的 hide-ui 值', () => {
-      const existingParams = new URLSearchParams('hide-ui=false')
+    test('hide-ui 和 hash 应该正确共存', () => {
       const result = buildBrowserUrl(
         'my-project',
         '1.0.0',
         'docs/intro',
-        '',
-        true,
-        existingParams
+        '#section-heading',
+        true
       )
-      expect(result).toEqual('/my-project/1.0.0/docs/intro?hide-ui=')
-    })
-
-    test('应该正确组合多个 query 参数、hash 和 hide-ui', () => {
-      const existingParams = new URLSearchParams('utm_source=email&referrer=github')
-      const result = buildBrowserUrl(
-        'my-project',
-        '1.0.0',
-        'docs/intro',
-        '#section1',
-        true,
-        existingParams
-      )
-      expect(result).toContain('utm_source=email')
-      expect(result).toContain('referrer=github')
-      expect(result).toContain('hide-ui=')
-      expect(result).toContain('#section1')
+      expect(result).toContain('?hide-ui=')
+      expect(result).toContain('#section-heading')
+      expect(result.indexOf('?')).toBeLessThan(result.indexOf('#'))
     })
   })
 
@@ -143,31 +123,6 @@ describe('buildBrowserUrl', () => {
       expect(result).toEqual('/my-project/2.0.0/docs/intro')
     })
 
-    test('版本切换时应该保留 query 参数', () => {
-      const existingParams = new URLSearchParams('utm_source=email')
-      
-      const resultV1 = buildBrowserUrl(
-        'my-project',
-        '1.0.0',
-        'docs/intro',
-        '',
-        false,
-        existingParams
-      )
-      
-      const resultV2 = buildBrowserUrl(
-        'my-project',
-        '2.0.0',
-        'docs/intro',
-        '',
-        false,
-        existingParams
-      )
-
-      expect(resultV1).toEqual('/my-project/1.0.0/docs/intro?utm_source=email')
-      expect(resultV2).toEqual('/my-project/2.0.0/docs/intro?utm_source=email')
-    })
-
     test('版本切换时应该保留 hash', () => {
       const resultV1 = buildBrowserUrl(
         'my-project',
@@ -188,6 +143,27 @@ describe('buildBrowserUrl', () => {
       expect(resultV1).toEqual('/my-project/1.0.0/docs/intro#section1')
       expect(resultV2).toEqual('/my-project/2.0.0/docs/intro#section1')
     })
+
+    test('版本切换时 hide-ui 选项独立控制', () => {
+      const resultWithHideUi = buildBrowserUrl(
+        'my-project',
+        '1.0.0',
+        'docs/intro',
+        '',
+        true
+      )
+      
+      const resultWithoutHideUi = buildBrowserUrl(
+        'my-project',
+        '2.0.0',
+        'docs/intro',
+        '',
+        false
+      )
+
+      expect(resultWithHideUi).toContain('?hide-ui=')
+      expect(resultWithoutHideUi).not.toContain('?')
+    })
   })
 
   describe('空页面路径', () => {
@@ -202,17 +178,26 @@ describe('buildBrowserUrl', () => {
       expect(result).toEqual('/my-project/1.0.0/')
     })
 
-    test('当页面路径为空但有 query 参数时应该生成正确的 URL', () => {
-      const existingParams = new URLSearchParams('utm_source=email')
+    test('当页面路径为空但有 hide-ui 时应该生成正确的 URL', () => {
       const result = buildBrowserUrl(
         'my-project',
         '1.0.0',
         '',
         '',
-        false,
-        existingParams
+        true
       )
-      expect(result).toEqual('/my-project/1.0.0/?utm_source=email')
+      expect(result).toEqual('/my-project/1.0.0/?hide-ui=')
+    })
+
+    test('当页面路径为空但有 hash 时应该生成正确的 URL', () => {
+      const result = buildBrowserUrl(
+        'my-project',
+        '1.0.0',
+        '',
+        '#top',
+        false
+      )
+      expect(result).toEqual('/my-project/1.0.0/#top')
     })
   })
 })
