@@ -276,43 +276,162 @@ describe('deleteDoc', () => {
 })
 
 describe('compare versions', () => {
-  test('should sort doc versions as semantic versions', async () => {
-    expect(
-      ProjectRepository.compareVersions({ name: '0.0.0' }, { name: '0.0.1' })
-    ).toBeLessThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: 'a' }, { name: 'b' })
-    ).toBeLessThan(0)
-    expect(
-      ProjectRepository.compareVersions(
-        { name: 'z' },
-        { name: '', tags: ['latest'] }
-      )
-    ).toBeLessThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: '0.0.10' }, { name: '0.1.1' })
-    ).toBeLessThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: '0.0.1' }, { name: '0.0.22' })
-    ).toBeLessThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: '0.0.2' }, { name: '0.0.22' })
-    ).toBeLessThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: '0.0.22' }, { name: '0.0.2' })
-    ).toBeGreaterThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: '0.0.3' }, { name: '0.0.22' })
-    ).toBeLessThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: '0.0.2a' }, { name: '0.0.10' })
-    ).toBeLessThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: '1.2.0' }, { name: '1.0' })
-    ).toBeGreaterThan(0)
-    expect(
-      ProjectRepository.compareVersions({ name: '1.2' }, { name: '2.0.0' })
-    ).toBeLessThan(0)
+  describe('语义化版本排序', () => {
+    test('应该按降序排列语义化版本（新版本在前）', () => {
+      expect(
+        ProjectRepository.compareVersions({ name: '0.0.0' }, { name: '0.0.1' })
+      ).toBeGreaterThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '0.0.1' }, { name: '0.0.0' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '1.0.0' }, { name: '0.0.1' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '0.0.1' }, { name: '1.0.0' })
+      ).toBeGreaterThan(0)
+    })
+
+    test('应该正确处理主版本号、次版本号、修订号的比较', () => {
+      expect(
+        ProjectRepository.compareVersions({ name: '2.0.0' }, { name: '1.9.9' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '1.10.0' }, { name: '1.2.0' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '1.2.0' }, { name: '1.10.0' })
+      ).toBeGreaterThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '1.0.10' }, { name: '1.0.9' })
+      ).toBeLessThan(0)
+    })
+
+    test('应该正确处理不完整的语义化版本', () => {
+      expect(
+        ProjectRepository.compareVersions({ name: '1.2.0' }, { name: '1.0' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '1.2' }, { name: '2.0.0' })
+      ).toBeGreaterThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '1' }, { name: '1.0.0' })
+      ).toEqual(0)
+    })
+  })
+
+  describe('latest 版本优先', () => {
+    test('名称为 latest 的版本应该排在最前面', () => {
+      expect(
+        ProjectRepository.compareVersions({ name: 'latest' }, { name: '1.0.0' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '1.0.0' }, { name: 'latest' })
+      ).toBeGreaterThan(0)
+    })
+
+    test('带有 latest 标签的版本应该排在最前面', () => {
+      expect(
+        ProjectRepository.compareVersions({ name: '1.0.0', tags: ['latest'] }, { name: '2.0.0' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '2.0.0' }, { name: '1.0.0', tags: ['latest'] })
+      ).toBeGreaterThan(0)
+    })
+
+    test('两个 latest 版本应该相等', () => {
+      expect(
+        ProjectRepository.compareVersions({ name: 'latest' }, { name: '1.0.0', tags: ['latest'] })
+      ).toEqual(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '1.0.0', tags: ['latest'] }, { name: 'latest' })
+      ).toEqual(0)
+    })
+  })
+
+  describe('非语义化版本处理', () => {
+    test('两个非语义化版本应该按字符串比较', () => {
+      expect(
+        ProjectRepository.compareVersions({ name: 'a' }, { name: 'b' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: 'b' }, { name: 'a' })
+      ).toBeGreaterThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: 'alpha' }, { name: 'beta' })
+      ).toBeLessThan(0)
+    })
+
+    test('语义化版本应该排在非语义化版本前面', () => {
+      expect(
+        ProjectRepository.compareVersions({ name: '1.0.0' }, { name: '0.0.2a' })
+      ).toBeLessThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '0.0.2a' }, { name: '1.0.0' })
+      ).toBeGreaterThan(0)
+      expect(
+        ProjectRepository.compareVersions({ name: '0.0.10' }, { name: '0.0.2a' })
+      ).toBeLessThan(0)
+    })
+  })
+
+  describe('混合场景排序', () => {
+    test('应该按正确顺序排列混合版本', () => {
+      const versions = [
+        { name: '1.0.0', tags: [] },
+        { name: '1.10.0', tags: [] },
+        { name: '1.2.0', tags: [] },
+        { name: 'latest', tags: [] },
+        { name: '0.0.2a', tags: [] },
+        { name: '2.0.0', tags: ['latest'] },
+        { name: 'alpha', tags: [] },
+      ]
+
+      const sorted = [...versions].sort((a, b) => ProjectRepository.compareVersions(a, b))
+
+      expect(sorted[0].name).toBe('latest')
+      expect(sorted[1].name).toBe('2.0.0')
+      expect(sorted[2].name).toBe('1.10.0')
+      expect(sorted[3].name).toBe('1.2.0')
+      expect(sorted[4].name).toBe('1.0.0')
+      expect(sorted[5].name).toBe('0.0.2a')
+      expect(sorted[6].name).toBe('alpha')
+    })
+
+    test('用户遇到的问题场景：1.10.0 应该排在 1.2.0 前面', () => {
+      const versions = [
+        { name: '1.10.0', tags: [] },
+        { name: '1.2.0', tags: [] },
+        { name: '1.0.0', tags: [] },
+      ]
+
+      const sorted = [...versions].sort((a, b) => ProjectRepository.compareVersions(a, b))
+
+      expect(sorted[0].name).toBe('1.10.0')
+      expect(sorted[1].name).toBe('1.2.0')
+      expect(sorted[2].name).toBe('1.0.0')
+    })
+
+    test('latest + 普通 semver + 异常版本混合排序', () => {
+      const versions = [
+        { name: '1.0.0', tags: [] },
+        { name: 'latest', tags: [] },
+        { name: '2.0.0', tags: [] },
+        { name: 'unstable', tags: [] },
+        { name: '1.5.0', tags: [] },
+        { name: 'v1.0.0', tags: [] },
+        { name: '0.9.0', tags: [] },
+      ]
+
+      const sorted = [...versions].sort((a, b) => ProjectRepository.compareVersions(a, b))
+
+      expect(sorted[0].name).toBe('latest')
+      expect(sorted[1].name).toBe('2.0.0')
+      expect(sorted[2].name).toBe('1.5.0')
+      expect(sorted.map(v => v.name).slice(3, 5)).toEqual(expect.arrayContaining(['1.0.0', 'v1.0.0']))
+      expect(sorted[5].name).toBe('0.9.0')
+      expect(sorted[6].name).toBe('unstable')
+    })
   })
 })
 
