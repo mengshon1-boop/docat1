@@ -189,8 +189,24 @@ async function deleteDoc(
 }
 
 /**
+ * Check if a version is considered a "latest" version
+ * A version is latest if:
+ * 1. Its name is exactly "latest"
+ * 2. Or it has a "latest" tag
+ * 
+ * @param version The version to check
+ * @returns True if it's a latest version, false otherwise
+ */
+function isLatestVersion(version: { name: string; tags?: string[] }): boolean {
+  return version.name === 'latest' || (version.tags ?? []).includes('latest')
+}
+
+/**
  * Compare two versions according to semantic version (semver library)
- * Will always consider the version latest as higher version
+ * Order of precedence:
+ * 1. "latest" versions (name is "latest" or has "latest" tag) come first
+ * 2. Semantic versions sorted in descending order (newest first)
+ * 3. Non-semantic versions sorted by string comparison
  *
  * @param {Object} versionA first version to compare
  * @param {string} versionA.name version name
@@ -204,22 +220,38 @@ function compareVersions(
   versionA: { name: string; tags?: string[] },
   versionB: { name: string; tags?: string[] }
 ): number {
-  if ((versionA.tags ?? []).includes('latest')) {
-    return 1
+  const isALatest = isLatestVersion(versionA)
+  const isBLatest = isLatestVersion(versionB)
+
+  if (isALatest && isBLatest) {
+    return 0
   }
 
-  if ((versionB.tags ?? []).includes('latest')) {
+  if (isALatest) {
     return -1
+  }
+
+  if (isBLatest) {
+    return 1
   }
 
   const semverA = semver.coerce(versionA.name)
   const semverB = semver.coerce(versionB.name)
 
-  if (semverA == null || semverB == null) {
+  if (semverA == null && semverB == null) {
     return versionA.name.localeCompare(versionB.name)
   }
 
-  return semver.compare(semverA, semverB)
+  if (semverA == null) {
+    return 1
+  }
+
+  if (semverB == null) {
+    return -1
+  }
+
+  const comparison = semver.compare(semverA, semverB)
+  return comparison === 0 ? 0 : -comparison
 }
 
 /**
