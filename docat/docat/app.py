@@ -38,6 +38,7 @@ from docat.utils import (
     is_forbidden_project_name,
     read_text_file,
     remove_docs,
+    sanitize_path,
 )
 
 DOCAT_STORAGE_PATH = Path(os.getenv("DOCAT_STORAGE_PATH", Path("/var/docat")))
@@ -379,7 +380,7 @@ def delete(
     status_code=status.HTTP_200_OK,
     responses={status.HTTP_404_NOT_FOUND: {"model": ApiResponse}},
 )
-def get_version_files(project: str, version: str, response: Response):
+def get_version_files(project: str, version: str):
     """
     Get a list of all files in a specific version of a project.
     """
@@ -387,12 +388,16 @@ def get_version_files(project: str, version: str, response: Response):
     version_path = project_base_path / version
 
     if not project_base_path.exists():
-        response.status_code = status.HTTP_404_NOT_FOUND
-        return ApiResponse(message=f"Project {project} not found")
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"message": f"Project {project} not found"}
+        )
 
     if not version_path.exists():
-        response.status_code = status.HTTP_404_NOT_FOUND
-        return ApiResponse(message=f"Version {version} not found")
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"message": f"Version {version} not found"}
+        )
 
     return get_file_list(version_path)
 
@@ -403,7 +408,7 @@ def get_version_files(project: str, version: str, response: Response):
     status_code=status.HTTP_200_OK,
     responses={status.HTTP_404_NOT_FOUND: {"model": ApiResponse}},
 )
-def compare_two_versions(project: str, version_old: str, version_new: str, response: Response):
+def compare_two_versions(project: str, version_old: str, version_new: str):
     """
     Compare two versions of a project and return the differences.
     """
@@ -412,16 +417,22 @@ def compare_two_versions(project: str, version_old: str, version_new: str, respo
     version_new_path = project_base_path / version_new
 
     if not project_base_path.exists():
-        response.status_code = status.HTTP_404_NOT_FOUND
-        return ApiResponse(message=f"Project {project} not found")
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"message": f"Project {project} not found"}
+        )
 
     if not version_old_path.exists():
-        response.status_code = status.HTTP_404_NOT_FOUND
-        return ApiResponse(message=f"Version {version_old} not found")
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"message": f"Version {version_old} not found"}
+        )
 
     if not version_new_path.exists():
-        response.status_code = status.HTTP_404_NOT_FOUND
-        return ApiResponse(message=f"Version {version_new} not found")
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"message": f"Version {version_new} not found"}
+        )
 
     files_added, files_removed, files_modified, files_unchanged = compare_versions(
         version_old_path, version_new_path, version_old, version_new
@@ -440,27 +451,42 @@ def compare_two_versions(project: str, version_old: str, version_new: str, respo
 @router.get(
     "/api/{project}/{version}/file/{file_path:path}",
     status_code=status.HTTP_200_OK,
-    responses={status.HTTP_404_NOT_FOUND: {"model": ApiResponse}},
+    responses={
+        status.HTTP_404_NOT_FOUND: {"model": ApiResponse},
+        status.HTTP_400_BAD_REQUEST: {"model": ApiResponse}
+    },
 )
-def get_file_content(project: str, version: str, file_path: str, response: Response):
+def get_file_content(project: str, version: str, file_path: str):
     """
     Get the content of a specific file in a version.
     """
     project_base_path = DOCAT_UPLOAD_FOLDER / project
     version_path = project_base_path / version
-    full_file_path = version_path / file_path
 
     if not project_base_path.exists():
-        response.status_code = status.HTTP_404_NOT_FOUND
-        return ApiResponse(message=f"Project {project} not found")
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"message": f"Project {project} not found"}
+        )
 
     if not version_path.exists():
-        response.status_code = status.HTTP_404_NOT_FOUND
-        return ApiResponse(message=f"Version {version} not found")
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"message": f"Version {version} not found"}
+        )
+
+    full_file_path = sanitize_path(version_path, file_path)
+    if full_file_path is None:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"message": "Invalid file path"}
+        )
 
     if not full_file_path.exists():
-        response.status_code = status.HTTP_404_NOT_FOUND
-        return ApiResponse(message=f"File {file_path} not found")
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"message": f"File {file_path} not found"}
+        )
 
     if is_binary_file(full_file_path):
         stat = full_file_path.stat()

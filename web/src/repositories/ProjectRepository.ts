@@ -24,9 +24,51 @@ export class ProjectError extends Error {
 
 const RESOURCE = 'doc'
 
+function parseDate(value: unknown): Date | null {
+  if (value == null) {
+    return null
+  }
+
+  if (value instanceof Date) {
+    return value
+  }
+
+  if (typeof value === 'number') {
+    const date = new Date(value)
+    if (!Number.isNaN(date.getTime())) {
+      return date
+    }
+    const dateFromSeconds = new Date(value * 1000)
+    if (!Number.isNaN(dateFromSeconds.getTime())) {
+      return dateFromSeconds
+    }
+    return null
+  }
+
+  if (typeof value === 'string') {
+    if (value === '') {
+      return null
+    }
+
+    const numberValue = Number(value)
+    if (!Number.isNaN(numberValue)) {
+      return parseDate(numberValue)
+    }
+
+    const date = new Date(value)
+    if (!Number.isNaN(date.getTime())) {
+      return date
+    }
+    return null
+  }
+
+  return null
+}
+
 function dateTimeReviver(key: string, value: unknown) {
   if (key === 'timestamp') {
-    return new Date(value as string)
+    const date = parseDate(value)
+    return date ?? value
   }
   return value
 }
@@ -371,10 +413,13 @@ async function getVersionFiles(projectName: string, version: string): Promise<Fi
 
   const json = (await res.json()) as FileListResponse
 
-  json.files = json.files.map((file) => ({
-    ...file,
-    last_modified: new Date(file.last_modified as unknown as string)
-  }))
+  json.files = json.files.map((file) => {
+    const parsedDate = parseDate(file.last_modified)
+    return {
+      ...file,
+      last_modified: parsedDate ?? new Date()
+    }
+  })
 
   return json
 }
@@ -419,12 +464,14 @@ async function compareVersions(projectName: string, versionOld: string, versionN
 
   json.files_modified = json.files_modified.map((fileDiff) => {
     if (fileDiff.type === 'binary' && fileDiff.binary_diff) {
+      const parsedOld = parseDate(fileDiff.binary_diff.last_modified_old)
+      const parsedNew = parseDate(fileDiff.binary_diff.last_modified_new)
       return {
         ...fileDiff,
         binary_diff: {
           ...fileDiff.binary_diff,
-          last_modified_old: new Date(fileDiff.binary_diff.last_modified_old as unknown as string),
-          last_modified_new: new Date(fileDiff.binary_diff.last_modified_new as unknown as string)
+          last_modified_old: parsedOld ?? new Date(),
+          last_modified_new: parsedNew ?? new Date()
         }
       }
     }

@@ -30,6 +30,56 @@ UPLOAD_FOLDER = "doc"
 DB_PATH = "db.json"
 
 
+def sanitize_path(base_path: Path, user_path: str) -> Path | None:
+    """
+    Sanitize a user-provided path to prevent path traversal attacks.
+    
+    Returns the resolved absolute path if it's within the base_path,
+    otherwise returns None.
+    """
+    try:
+        user_path_obj = Path(user_path)
+        
+        if user_path_obj.is_absolute():
+            return None
+        
+        if ".." in user_path_obj.parts:
+            return None
+        
+        if user_path.startswith("/") or user_path.startswith("\\"):
+            return None
+        
+        resolved_base = base_path.resolve()
+        resolved_path = (resolved_base / user_path).resolve()
+        
+        relative_path = resolved_path.relative_to(resolved_base)
+        
+        if ".." in str(relative_path):
+            return None
+        
+        return resolved_path
+    except (ValueError, RuntimeError):
+        return None
+
+
+def compute_file_hash(file_path: Path, algorithm: str = "sha256") -> str:
+    """
+    Compute the hash of a file using the specified algorithm.
+    
+    Defaults to SHA-256 for security, but can use other algorithms
+    like md5 for faster (but less secure) comparisons.
+    """
+    hash_func = hashlib.new(algorithm)
+    
+    try:
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(8192), b""):
+                hash_func.update(chunk)
+        return hash_func.hexdigest()
+    except Exception:
+        return ""
+
+
 def is_dir(self):
     """Return True if this archive member is a directory."""
     if self.filename.endswith("/"):
@@ -461,27 +511,29 @@ def compare_versions(
         if file_old is None or file_new is None:
             continue
         
-        if file_old.size == file_new.size and file_old.last_modified == file_new.last_modified:
-            files_unchanged.append(path)
-            continue
-        
         is_binary_old = file_old.is_binary
         is_binary_new = file_new.is_binary
         
         if is_binary_old or is_binary_new:
-            binary_diff = BinaryFileDiff(
-                path=path,
-                size_old=file_old.size,
-                size_new=file_new.size,
-                size_change=file_new.size - file_old.size,
-                last_modified_old=file_old.last_modified,
-                last_modified_new=file_new.last_modified,
-            )
-            files_modified.append(FileDiff(
-                path=path,
-                type='binary',
-                binary_diff=binary_diff,
-            ))
+            hash_old = compute_file_hash(version_old_path / path)
+            hash_new = compute_file_hash(version_new_path / path)
+            
+            if hash_old == hash_new and hash_old != "":
+                files_unchanged.append(path)
+            else:
+                binary_diff = BinaryFileDiff(
+                    path=path,
+                    size_old=file_old.size,
+                    size_new=file_new.size,
+                    size_change=file_new.size - file_old.size,
+                    last_modified_old=file_old.last_modified,
+                    last_modified_new=file_new.last_modified,
+                )
+                files_modified.append(FileDiff(
+                    path=path,
+                    type='binary',
+                    binary_diff=binary_diff,
+                ))
         else:
             lines_old = read_text_file(version_old_path / path)
             lines_new = read_text_file(version_new_path / path)
