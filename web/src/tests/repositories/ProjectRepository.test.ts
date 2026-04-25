@@ -612,3 +612,108 @@ describe('getLatestVersion', () => {
     expect(latestVersion).toStrictEqual(versions[0])
   })
 })
+
+describe('parseDate', () => {
+  test('should return null for null and undefined', () => {
+    expect(ProjectRepository.parseDate(null)).toBeNull()
+    expect(ProjectRepository.parseDate(undefined)).toBeNull()
+  })
+
+  test('should return the same Date object when passed a Date', () => {
+    const date = new Date('2023-01-15T10:30:00Z')
+    expect(ProjectRepository.parseDate(date)).toBe(date)
+  })
+
+  test('should parse ISO string correctly', () => {
+    const isoString = '2023-01-15T10:30:00.000Z'
+    const result = ProjectRepository.parseDate(isoString)
+    expect(result).not.toBeNull()
+    expect(result?.toISOString()).toBe(isoString)
+  })
+
+  test('should parse ISO string without milliseconds', () => {
+    const isoString = '2023-01-15T10:30:00Z'
+    const result = ProjectRepository.parseDate(isoString)
+    expect(result).not.toBeNull()
+    expect(result?.getTime()).toBe(new Date(isoString).getTime())
+  })
+
+  test('should parse millisecond timestamp correctly', () => {
+    const msTimestamp = 1673778600000
+    const result = ProjectRepository.parseDate(msTimestamp)
+    expect(result).not.toBeNull()
+    expect(result?.getTime()).toBe(msTimestamp)
+  })
+
+  test('should parse second timestamp correctly', () => {
+    const secTimestamp = 1673778600
+    const result = ProjectRepository.parseDate(secTimestamp)
+    expect(result).not.toBeNull()
+    expect(result?.getTime()).toBe(secTimestamp * 1000)
+  })
+
+  test('should parse stringified millisecond timestamp', () => {
+    const msTimestamp = '1673778600000'
+    const result = ProjectRepository.parseDate(msTimestamp)
+    expect(result).not.toBeNull()
+    expect(result?.getTime()).toBe(1673778600000)
+  })
+
+  test('should parse stringified second timestamp', () => {
+    const secTimestamp = '1673778600'
+    const result = ProjectRepository.parseDate(secTimestamp)
+    expect(result).not.toBeNull()
+    expect(result?.getTime()).toBe(1673778600 * 1000)
+  })
+
+  test('should return null for empty string', () => {
+    expect(ProjectRepository.parseDate('')).toBeNull()
+  })
+
+  test('should return null for invalid date string', () => {
+    expect(ProjectRepository.parseDate('not-a-valid-date')).toBeNull()
+  })
+
+  test('should return null for NaN', () => {
+    expect(ProjectRepository.parseDate(Number.NaN)).toBeNull()
+  })
+
+  test('should return null for Infinity', () => {
+    expect(ProjectRepository.parseDate(Number.POSITIVE_INFINITY)).toBeNull()
+    expect(ProjectRepository.parseDate(Number.NEGATIVE_INFINITY)).toBeNull()
+  })
+
+  test('should handle various date formats', () => {
+    const testCases = [
+      { input: '2023-01-15', expected: new Date('2023-01-15') },
+      { input: '2023-01-15T10:30:00', expected: new Date('2023-01-15T10:30:00') },
+      { input: '2023/01/15', expected: new Date('2023/01/15') },
+      { input: 'Jan 15, 2023', expected: new Date('Jan 15, 2023') },
+    ]
+
+    testCases.forEach(({ input, expected }) => {
+      const result = ProjectRepository.parseDate(input)
+      expect(result).not.toBeNull()
+      if (result && !Number.isNaN(expected.getTime())) {
+        expect(result.getTime()).not.toBeNaN()
+      }
+    })
+  })
+
+  test('should handle edge cases without crashing', () => {
+    const edgeCases = [
+      {},
+      [],
+      () => {},
+      true,
+      false,
+      Symbol('date'),
+      BigInt(123456),
+    ]
+
+    edgeCases.forEach((input) => {
+      const result = ProjectRepository.parseDate(input)
+      expect(result).toBeNull()
+    })
+  })
+})

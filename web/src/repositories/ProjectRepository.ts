@@ -24,7 +24,7 @@ export class ProjectError extends Error {
 
 const RESOURCE = 'doc'
 
-function parseDate(value: unknown): Date | null {
+export function parseDate(value: unknown): Date | null {
   if (value == null) {
     return null
   }
@@ -34,14 +34,24 @@ function parseDate(value: unknown): Date | null {
   }
 
   if (typeof value === 'number') {
-    const date = new Date(value)
-    if (!Number.isNaN(date.getTime())) {
-      return date
+    if (Number.isNaN(value) || !Number.isFinite(value)) {
+      return null
     }
-    const dateFromSeconds = new Date(value * 1000)
-    if (!Number.isNaN(dateFromSeconds.getTime())) {
-      return dateFromSeconds
+
+    const isLikelySeconds = value <= 9999999999
+
+    if (isLikelySeconds) {
+      const dateFromSeconds = new Date(value * 1000)
+      if (!Number.isNaN(dateFromSeconds.getTime())) {
+        return dateFromSeconds
+      }
     }
+
+    const dateFromMs = new Date(value)
+    if (!Number.isNaN(dateFromMs.getTime())) {
+      return dateFromMs
+    }
+
     return null
   }
 
@@ -431,7 +441,7 @@ async function getVersionFiles(projectName: string, version: string): Promise<Fi
  * @param versionNew New version name
  * @returns Compare response
  */
-async function compareVersions(projectName: string, versionOld: string, versionNew: string): Promise<CompareResponse> {
+async function compareProjectVersions(projectName: string, versionOld: string, versionNew: string): Promise<CompareResponse> {
   let res: Response
   try {
     res = await fetch(`/api/${projectName}/compare/${versionOld}/${versionNew}`)
@@ -533,8 +543,9 @@ const exp = {
   isFavorite,
   setFavorite,
   getVersionFiles,
-  compareProjectVersions: compareVersions,
-  getFileContent
+  compareProjectVersions,
+  getFileContent,
+  parseDate
 }
 
 export default exp
