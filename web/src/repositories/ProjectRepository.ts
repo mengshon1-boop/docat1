@@ -1,6 +1,26 @@
 import semver from 'semver'
 import type ProjectDetails from '../models/ProjectDetails'
+import type { CompareResponse, FileContentResponse, FileListResponse } from '../models/VersionDiff'
 import { type Project } from '../models/ProjectsResponse'
+
+export enum ProjectErrorType {
+  ProjectNotFound = 'ProjectNotFound',
+  NetworkError = 'NetworkError',
+  EmptyVersions = 'EmptyVersions',
+  VersionNotFound = 'VersionNotFound'
+}
+
+export class ProjectError extends Error {
+  type: ProjectErrorType
+  details?: string
+
+  constructor(type: ProjectErrorType, message: string, details?: string) {
+    super(message)
+    this.type = type
+    this.details = details
+    this.name = 'ProjectError'
+  }
+}
 
 const RESOURCE = 'doc'
 
@@ -25,13 +45,43 @@ function filterHiddenVersions(allProjects: Project[]): Project[] {
 /**
  * Returns a list of all versions of a project.
  * @param {string} projectName Name of the project
+ * @throws {ProjectError} When project is not found, network error occurs, or versions list is empty
  */
 async function getVersions(projectName: string): Promise<ProjectDetails[]> {
-  const res = await fetch(`/api/projects/${projectName}?include_hidden=true`)
+  let res: Response
+  try {
+    res = await fetch(`/api/projects/${projectName}?include_hidden=true`)
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Unknown network error'
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      'Failed to fetch project versions',
+      errorMsg
+    )
+  }
 
   if (!res.ok) {
-    console.error(((await res.json()) as { message: string }).message)
-    return []
+    if (res.status === 404) {
+      throw new ProjectError(
+        ProjectErrorType.ProjectNotFound,
+        `Project '${projectName}' does not exist`,
+        `Status: ${res.status}`
+      )
+    }
+
+    let errorMessage = 'Unknown error'
+    try {
+      const json = (await res.json()) as { message: string }
+      errorMessage = json.message
+    } catch {
+      // Ignore JSON parse error
+    }
+
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      `Failed to fetch project versions: ${res.status}`,
+      errorMessage
+    )
   }
 
   const json = (await res.json()) as {
@@ -276,6 +326,153 @@ function setFavorite(projectName: string, shouldBeFavorite: boolean): void {
   }
 }
 
+/**
+ * Get a list of all files in a specific version of a project.
+ * @param projectName Name of the project
+ * @param version Version name
+ * @returns File list response
+ */
+async function getVersionFiles(projectName: string, version: string): Promise<FileListResponse> {
+  let res: Response
+  try {
+    res = await fetch(`/api/${projectName}/${version}/files`)
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Unknown network error'
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      'Failed to fetch version files',
+      errorMsg
+    )
+  }
+
+  if (!res.ok) {
+    let errorMessage = 'Unknown error'
+    try {
+      const json = (await res.json()) as { message: string }
+      errorMessage = json.message
+    } catch {
+      // Ignore JSON parse error
+    }
+
+    if (res.status === 404) {
+      throw new ProjectError(
+        ProjectErrorType.VersionNotFound,
+        'Version not found',
+        errorMessage
+      )
+    }
+
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      `Failed to fetch version files: ${res.status}`,
+      errorMessage
+    )
+  }
+
+  const json = (await res.json()) as FileListResponse
+
+  json.files = json.files.map((file) => ({
+    ...file,
+    last_modified: new Date(file.last_modified as unknown as string)
+  }))
+
+  return json
+}
+
+/**
+ * Compare two versions of a project.
+ * @param projectName Name of the project
+ * @param versionOld Old version name
+ * @param versionNew New version name
+ * @returns Compare response
+ */
+async function compareVersions(projectName: string, versionOld: string, versionNew: string): Promise<CompareResponse> {
+  let res: Response
+  try {
+    res = await fetch(`/api/${projectName}/compare/${versionOld}/${versionNew}`)
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Unknown network error'
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      'Failed to compare versions',
+      errorMsg
+    )
+  }
+
+  if (!res.ok) {
+    let errorMessage = 'Unknown error'
+    try {
+      const json = (await res.json()) as { message: string }
+      errorMessage = json.message
+    } catch {
+      // Ignore JSON parse error
+    }
+
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      `Failed to compare versions: ${res.status}`,
+      errorMessage
+    )
+  }
+
+  const json = (await res.json()) as CompareResponse
+
+  json.files_modified = json.files_modified.map((fileDiff) => {
+    if (fileDiff.type === 'binary' && fileDiff.binary_diff) {
+      return {
+        ...fileDiff,
+        binary_diff: {
+          ...fileDiff.binary_diff,
+          last_modified_old: new Date(fileDiff.binary_diff.last_modified_old as unknown as string),
+          last_modified_new: new Date(fileDiff.binary_diff.last_modified_new as unknown as string)
+        }
+      }
+    }
+    return fileDiff
+  })
+
+  return json
+}
+
+/**
+ * Get the content of a specific file in a version.
+ * @param projectName Name of the project
+ * @param version Version name
+ * @param filePath Path to the file
+ * @returns File content response
+ */
+async function getFileContent(projectName: string, version: string, filePath: string): Promise<FileContentResponse> {
+  let res: Response
+  try {
+    res = await fetch(`/api/${projectName}/${version}/file/${filePath}`)
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Unknown network error'
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      'Failed to fetch file content',
+      errorMsg
+    )
+  }
+
+  if (!res.ok) {
+    let errorMessage = 'Unknown error'
+    try {
+      const json = (await res.json()) as { message: string }
+      errorMessage = json.message
+    } catch {
+      // Ignore JSON parse error
+    }
+
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      `Failed to fetch file content: ${res.status}`,
+      errorMessage
+    )
+  }
+
+  return (await res.json()) as FileContentResponse
+}
+
 const exp = {
   getVersions,
   getLatestVersion,
@@ -287,7 +484,10 @@ const exp = {
   deleteDoc,
   compareVersions,
   isFavorite,
-  setFavorite
+  setFavorite,
+  getVersionFiles,
+  compareProjectVersions: compareVersions,
+  getFileContent
 }
 
 export default exp

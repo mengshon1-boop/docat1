@@ -3,23 +3,13 @@
 
 import ProjectDetails from '../../models/ProjectDetails'
 import { type Project } from '../../models/ProjectsResponse'
-import ProjectRepository from '../../repositories/ProjectRepository'
+import ProjectRepository, { ProjectError, ProjectErrorType } from '../../repositories/ProjectRepository'
 const mockFetchData = (fetchData: any): void => {
   globalThis.fetch = vi.fn().mockImplementation(
     async () =>
       await Promise.resolve({
         ok: true,
         json: async () => await Promise.resolve(fetchData)
-      })
-  )
-}
-
-const mockFetchError = (errorMsg = 'Error'): void => {
-  globalThis.fetch = vi.fn().mockImplementation(
-    async () =>
-      await Promise.resolve({
-        ok: false,
-        json: async () => await Promise.resolve({ message: errorMsg })
       })
   )
 }
@@ -33,6 +23,12 @@ const mockFetchStatus = (status: number, message?: string): void => {
         json: async () => await Promise.resolve({ message: message ?? 'Error' })
       })
   )
+}
+
+const mockFetchNetworkError = (): void => {
+  globalThis.fetch = vi.fn().mockImplementation(() => {
+    throw new Error('Network error')
+  })
 }
 
 describe('get versions', () => {
@@ -50,16 +46,40 @@ describe('get versions', () => {
     expect(result).toEqual(responseData)
   })
 
-  test('should return empty array on error and log error', async () => {
-    const projectName = 'test'
+  test('should throw ProjectError with ProjectNotFound type on 404', async () => {
+    const projectName = 'nonexistent-project'
 
-    mockFetchError('Test Error')
-    console.error = vi.fn()
+    mockFetchStatus(404, 'Project not found')
 
-    const result = await ProjectRepository.getVersions(projectName)
+    await expect(ProjectRepository.getVersions(projectName)).rejects.toThrow(ProjectError)
+    await expect(ProjectRepository.getVersions(projectName)).rejects.toMatchObject({
+      type: ProjectErrorType.ProjectNotFound,
+      message: expect.stringContaining(projectName)
+    })
+  })
 
-    expect(result).toEqual([])
-    expect(console.error).toBeCalledWith('Test Error')
+  test('should throw ProjectError with NetworkError type on other status codes', async () => {
+    const projectName = 'test-project'
+
+    mockFetchStatus(500, 'Internal server error')
+
+    await expect(ProjectRepository.getVersions(projectName)).rejects.toThrow(ProjectError)
+    await expect(ProjectRepository.getVersions(projectName)).rejects.toMatchObject({
+      type: ProjectErrorType.NetworkError,
+      details: 'Internal server error'
+    })
+  })
+
+  test('should throw ProjectError with NetworkError type on network failure', async () => {
+    const projectName = 'test-project'
+
+    mockFetchNetworkError()
+
+    await expect(ProjectRepository.getVersions(projectName)).rejects.toThrow(ProjectError)
+    await expect(ProjectRepository.getVersions(projectName)).rejects.toMatchObject({
+      type: ProjectErrorType.NetworkError,
+      details: 'Network error'
+    })
   })
 })
 
