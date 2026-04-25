@@ -10,6 +10,17 @@ export enum ProjectErrorType {
   VersionNotFound = 'VersionNotFound'
 }
 
+export enum UploadErrorType {
+  CorruptedZip = 'corrupted_zip',
+  EmptyZip = 'empty_zip',
+  InvalidPath = 'invalid_path',
+  FileTooLarge = 'file_too_large',
+  UnsupportedType = 'unsupported_type',
+  NoIndexHtml = 'no_index_html',
+  ExtractionFailed = 'extraction_failed',
+  ServerError = 'server_error'
+}
+
 export class ProjectError extends Error {
   type: ProjectErrorType
   details?: string
@@ -188,51 +199,148 @@ function getProjectDocsURL(
   return `/${RESOURCE}/${projectName}/${version}/${docsPath ?? ''}${hash ?? ''}`
 }
 
+export interface UploadResult {
+  success: boolean
+  message: string
+  errorType?: UploadErrorType
+  details?: string
+  isWarning?: boolean
+}
+
+interface UploadResponse {
+  success: boolean
+  message: string
+  error_type?: string
+  details?: string
+}
+
+function getUploadErrorMessage(errorType: string | undefined, message: string, details?: string): string {
+  let userMessage = message
+
+  switch (errorType) {
+    case UploadErrorType.CorruptedZip:
+      userMessage = 'The zip file appears to be corrupted. Please try creating a new zip file and upload again.'
+      break
+    case UploadErrorType.EmptyZip:
+      userMessage = 'The zip file is empty. Please ensure your zip file contains at least one document file (like index.html).'
+      break
+    case UploadErrorType.InvalidPath:
+      userMessage = 'The zip file contains invalid file paths. Please check for paths containing ".." or absolute paths.'
+      break
+    case UploadErrorType.FileTooLarge:
+      userMessage = 'The zip file or one of its files exceeds the maximum allowed size.'
+      break
+    case UploadErrorType.UnsupportedType:
+      userMessage = 'The zip file contains unsupported file types.'
+      break
+    case UploadErrorType.NoIndexHtml:
+      userMessage = message
+      break
+    case UploadErrorType.ExtractionFailed:
+      userMessage = 'Failed to extract the zip file. The file may be corrupted or in an unsupported format.'
+      break
+    case UploadErrorType.ServerError:
+      userMessage = 'A server error occurred during upload. Please try again later.'
+      break
+    default:
+      userMessage = message
+  }
+
+  if (details) {
+    return `${userMessage}\n\nDetails: ${details}`
+  }
+
+  return userMessage
+}
+
 /**
  * Uploads new project documentation
  * @param {string} projectName Name of the project
  * @param {string} version Name of the version
  * @param {FormData} body Data to upload
- * @returns {Promise<{ success: boolean, message: string }>} Success status and (error) message
+ * @returns {Promise<UploadResult>} Success status, message, and optional error details
  */
 async function upload(
   projectName: string,
   version: string,
   body: FormData
-): Promise<{ success: boolean; message: string }> {
+): Promise<UploadResult> {
   try {
     const resp = await fetch(`/api/${projectName}/${version}`, {
       method: 'POST',
       body
     })
 
+    let responseJson: UploadResponse | undefined
+    try {
+      responseJson = (await resp.json()) as UploadResponse
+    } catch {
+      // JSON parse error handling below
+    }
+
     if (resp.ok) {
-      const json = (await resp.json()) as { message: string }
+      const json = responseJson || { success: true, message: 'Upload successful' }
       const msg = json.message
+      
+      if (json.error_type === UploadErrorType.NoIndexHtml) {
+        return {
+          success: true,
+          message: getUploadErrorMessage(json.error_type, msg, json.details),
+          errorType: json.error_type as UploadErrorType,
+          details: json.details,
+          isWarning: true
+        }
+      }
+
       return { success: true, message: msg }
     }
 
+    const json = responseJson || { success: false, message: 'Upload failed' }
+    
     switch (resp.status) {
       case 401:
         return {
           success: false,
-          message: 'Failed to upload documentation: Version already exists'
+          message: 'Authentication required. Please provide a valid token or log in.',
+          errorType: json.error_type as UploadErrorType
+        }
+      case 403:
+        return {
+          success: false,
+          message: json.message || 'You do not have permission to perform this action.',
+          errorType: json.error_type as UploadErrorType
+        }
+      case 404:
+        return {
+          success: false,
+          message: 'The requested resource was not found.',
+          errorType: json.error_type as UploadErrorType
+        }
+      case 409:
+        return {
+          success: false,
+          message: json.message || 'Conflict: the version or tag already exists.',
+          errorType: json.error_type as UploadErrorType
         }
       case 504:
         return {
           success: false,
-          message: 'Failed to upload documentation: Server unreachable'
+          message: 'Server unreachable. Please try again later.',
+          errorType: UploadErrorType.ServerError
         }
       default:
         return {
           success: false,
-          message: `Failed to upload documentation: ${((await resp.json()) as { message: string }).message}`
+          message: getUploadErrorMessage(json.error_type, json.message, json.details),
+          errorType: json.error_type as UploadErrorType,
+          details: json.details
         }
     }
   } catch (e) {
     return {
       success: false,
-      message: `Failed to upload documentation: ${(e as { message: string }).message}`
+      message: `Network error: ${(e as Error).message || 'Unknown error occurred'}`,
+      errorType: UploadErrorType.ServerError
     }
   }
 }

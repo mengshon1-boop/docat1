@@ -4,9 +4,13 @@ docat utilities
 
 import difflib
 import hashlib
+import io
 import os
 import shutil
+import zipfile
+from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from functools import cache
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
@@ -23,7 +27,27 @@ from docat.models import (
     ProjectVersion,
     Stats,
     TextFileDiff,
+    UploadErrorType,
 )
+
+
+@dataclass(frozen=True)
+class UploadValidationResult:
+    valid: bool
+    error_type: UploadErrorType | None = None
+    error_message: str | None = None
+    details: str | None = None
+
+
+MAX_FILE_SIZE = 500 * 1024 * 1024
+ALLOWED_EXTENSIONS = {
+    ".html", ".htm", ".css", ".js", ".json",
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+    ".pdf", ".txt", ".md",
+    ".woff", ".woff2", ".ttf", ".eot",
+    ".xml", ".yaml", ".yml", ".toml",
+    ".map", ".wasm"
+}
 
 NGINX_CONFIG_PATH = Path("/etc/nginx/locations.d")
 UPLOAD_FOLDER = "doc"
@@ -97,6 +121,151 @@ def is_dir(self):
 # extracted correctly
 # see: https://github.com/python/cpython/issues/117084
 ZipInfo.is_dir = is_dir  # type: ignore[method-assign]
+
+
+def validate_zip_file(zip_bytes: bytes) -> UploadValidationResult:
+    """
+    Validate a zip file before extraction.
+    
+    Checks:
+    1. Is it a valid zip file?
+    2. Is it empty (no files)?
+    3. Are all file paths valid (no path traversal)?
+    4. Are individual files within size limits?
+    5. Are all file types allowed?
+    
+    Returns:
+        UploadValidationResult with validation status and error details
+    """
+    try:
+        with io.BytesIO(zip_bytes) as zip_buffer:
+            with ZipFile(zip_buffer, "r") as zipf:
+                file_list = zipf.infolist()
+                
+                if not file_list:
+                    return UploadValidationResult(
+                        valid=False,
+                        error_type=UploadErrorType.EMPTY_ZIP,
+                        error_message="The zip file is empty",
+                        details="No files found in the zip archive. Please ensure your zip contains at least one file."
+                    )
+                
+                has_files = False
+                invalid_paths = []
+                oversized_files = []
+                unsupported_types = []
+                index_html_found = False
+                
+                for info in file_list:
+                    if info.is_dir():
+                        continue
+                    
+                    has_files = True
+                    
+                    filename = info.filename
+                    
+                    if filename == "index.html" or filename.endswith("/index.html"):
+                        if "/" not in filename:
+                            index_html_found = True
+                    
+                    if is_invalid_path(filename):
+                        invalid_paths.append(filename)
+                        continue
+                    
+                    if info.file_size > MAX_FILE_SIZE:
+                        oversized_files.append(f"{filename} ({readable_size(info.file_size)})")
+                        continue
+                    
+                    ext = Path(filename).suffix.lower()
+                    if ext and ext not in ALLOWED_EXTENSIONS:
+                        unsupported_types.append(f"{filename} ({ext})")
+                
+                if not has_files:
+                    return UploadValidationResult(
+                        valid=False,
+                        error_type=UploadErrorType.EMPTY_ZIP,
+                        error_message="The zip file contains no valid files",
+                        details="The zip archive only contains directories or is empty. Please ensure it contains at least one document file."
+                    )
+                
+                if invalid_paths:
+                    return UploadValidationResult(
+                        valid=False,
+                        error_type=UploadErrorType.INVALID_PATH,
+                        error_message="Invalid file paths detected in zip file",
+                        details=f"The following paths are invalid: {', '.join(invalid_paths[:5])}. "
+                                f"Paths must not contain '..' or start with '/'. "
+                                f"Found {len(invalid_paths)} invalid path(s) total."
+                    )
+                
+                if oversized_files:
+                    return UploadValidationResult(
+                        valid=False,
+                        error_type=UploadErrorType.FILE_TOO_LARGE,
+                        error_message="File size limit exceeded",
+                        details=f"The following files exceed the maximum size of {readable_size(MAX_FILE_SIZE)}: "
+                                f"{', '.join(oversized_files[:5])}. "
+                                f"Found {len(oversized_files)} oversized file(s) total."
+                    )
+                
+                if unsupported_types:
+                    return UploadValidationResult(
+                        valid=False,
+                        error_type=UploadErrorType.UNSUPPORTED_TYPE,
+                        error_message="Unsupported file types detected",
+                        details=f"The following file types are not allowed: {', '.join(unsupported_types[:5])}. "
+                                f"Allowed types include: html, css, js, images, fonts, and common document formats. "
+                                f"Found {len(unsupported_types)} unsupported file(s) total."
+                    )
+                
+                return UploadValidationResult(
+                    valid=True,
+                    error_type=None,
+                    error_message=None,
+                    details=None
+                )
+                
+    except zipfile.BadZipFile as e:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.CORRUPTED_ZIP,
+            error_message="The zip file is corrupted",
+            details=f"Failed to read zip file: {str(e)}. Please ensure the file is a valid zip archive."
+        )
+    except Exception as e:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.SERVER_ERROR,
+            error_message="Error validating zip file",
+            details=f"Unexpected error during validation: {str(e)}"
+        )
+
+
+def is_invalid_path(filename: str) -> bool:
+    """
+    Check if a file path is invalid (path traversal, absolute paths, etc.).
+    
+    Returns True if the path is invalid, False if it's safe.
+    """
+    if not filename:
+        return True
+    
+    if ".." in filename.split("/") or ".." in filename.split("\\"):
+        return True
+    
+    if filename.startswith("/") or filename.startswith("\\"):
+        return True
+    
+    if ":" in filename and len(filename) > 2 and filename[1] == ":":
+        return True
+    
+    try:
+        if "\x00" in filename:
+            return True
+    except Exception:
+        pass
+    
+    return False
 
 
 def create_symlink(source, destination):

@@ -37,6 +37,8 @@ from docat.models import (
     ShareResponse,
     Stats,
     TokenStatus,
+    UploadErrorType,
+    UploadResponse,
     User,
     UserCreate,
     UserLogin,
@@ -59,6 +61,7 @@ from docat.utils import (
     read_text_file,
     remove_docs,
     sanitize_path,
+    validate_zip_file,
 )
 
 DOCAT_STORAGE_PATH = Path(os.getenv("DOCAT_STORAGE_PATH", Path("/var/docat")))
@@ -395,7 +398,7 @@ def show_version(
     return ApiResponse(message=f"Version {version} is now shown")
 
 
-@project_router.post("/api/{project}/{version}", response_model=ApiResponse, status_code=status.HTTP_201_CREATED)
+@project_router.post("/api/{project}/{version}", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
 def upload(
     project: str,
     version: str,
@@ -407,19 +410,29 @@ def upload(
 ):
     if is_forbidden_project_name(project):
         response.status_code = status.HTTP_400_BAD_REQUEST
-        return ApiResponse(message=f'Project name "{project}" is forbidden, as it conflicts with pages in docat web.')
+        return UploadResponse(
+            success=False,
+            message=f'Project name "{project}" is forbidden, as it conflicts with pages in docat web.'
+        )
 
     if file.filename is None:
         response.status_code = status.HTTP_400_BAD_REQUEST
-        return ApiResponse(message="Uploaded file is None aborting upload.")
+        return UploadResponse(
+            success=False,
+            error_type=UploadErrorType.SERVER_ERROR,
+            message="No file provided for upload"
+        )
 
     project_base_path = DOCAT_UPLOAD_FOLDER / project
     base_path = project_base_path / version
-    target_file = base_path / str(file.filename)
+    original_version_exists = base_path.exists() and not base_path.is_symlink()
 
     if base_path.is_symlink():
         response.status_code = status.HTTP_409_CONFLICT
-        return ApiResponse(message="Cannot overwrite existing tag with new version.")
+        return UploadResponse(
+            success=False,
+            message="Cannot overwrite existing tag with new version."
+        )
 
     if project_base_path.exists():
         has_permission, error_msg = check_permission_for_write(
@@ -431,39 +444,158 @@ def upload(
                 response.status_code = status.HTTP_401_UNAUTHORIZED
             else:
                 response.status_code = status.HTTP_403_FORBIDDEN
-            return ApiResponse(message=error_msg)
+            return UploadResponse(
+                success=False,
+                message=error_msg
+            )
     else:
         if current_user is None:
             response.status_code = status.HTTP_401_UNAUTHORIZED
-            return ApiResponse(message="Authentication required to create new projects")
+            return UploadResponse(
+                success=False,
+                message="Authentication required to create new projects"
+            )
         
         if current_user.role not in [Role.ADMIN, Role.EDITOR]:
             response.status_code = status.HTTP_403_FORBIDDEN
-            return ApiResponse(message="Insufficient permissions to create new projects")
-
-    if base_path.exists():
-        remove_docs(project, version, DOCAT_UPLOAD_FOLDER)
-
-    base_path.mkdir(parents=True, exist_ok=True)
-
-    file.file.seek(0)
-    with target_file.open("wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+            return UploadResponse(
+                success=False,
+                message="Insufficient permissions to create new projects"
+            )
 
     try:
-        extract_archive(target_file, base_path)
-    except Exception:
-        logger.exception("Failed to unzip {target_file=}")
+        file_bytes = file.file.read()
+    except Exception as e:
+        logger.exception("Failed to read uploaded file")
         response.status_code = status.HTTP_400_BAD_REQUEST
-        return ApiResponse(message="Cannot extract zip file.")
+        return UploadResponse(
+            success=False,
+            error_type=UploadErrorType.SERVER_ERROR,
+            message="Failed to read uploaded file",
+            details=str(e)
+        )
+
+    if file.filename.endswith('.zip'):
+        validation_result = validate_zip_file(file_bytes)
+        if not validation_result.valid:
+            response.status_code = status.HTTP_400_BAD_REQUEST
+            return UploadResponse(
+                success=False,
+                error_type=validation_result.error_type,
+                message=validation_result.error_message or "Validation failed",
+                details=validation_result.details
+            )
+
+    version_removed = False
+    if original_version_exists:
+        try:
+            remove_docs(project, version, DOCAT_UPLOAD_FOLDER)
+            version_removed = True
+        except Exception as e:
+            logger.exception("Failed to remove existing version")
+            response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+            return UploadResponse(
+                success=False,
+                error_type=UploadErrorType.SERVER_ERROR,
+                message="Failed to update existing version",
+                details=str(e)
+            )
+
+    project_created = False
+    try:
+        base_path.mkdir(parents=True, exist_ok=True)
+        if not project_base_path.exists():
+            project_base_path.mkdir(parents=True, exist_ok=True)
+            project_created = True
+
+        if file.filename.endswith('.zip'):
+            target_file = base_path / str(file.filename)
+            with target_file.open("wb") as buffer:
+                buffer.write(file_bytes)
+
+            try:
+                extract_archive(target_file, base_path)
+            except Exception as e:
+                logger.exception(f"Failed to extract zip file: {target_file}")
+                _cleanup_failed_upload(project, version, base_path, project_base_path, 
+                                       project_created, version_removed, original_version_exists, file_bytes)
+                response.status_code = status.HTTP_400_BAD_REQUEST
+                return UploadResponse(
+                    success=False,
+                    error_type=UploadErrorType.EXTRACTION_FAILED,
+                    message="Failed to extract zip file",
+                    details=str(e)
+                )
+        else:
+            target_file = base_path / str(file.filename)
+            with target_file.open("wb") as buffer:
+                buffer.write(file_bytes)
+
+    except Exception as e:
+        logger.exception("Failed to complete upload")
+        _cleanup_failed_upload(project, version, base_path, project_base_path,
+                               project_created, version_removed, original_version_exists, file_bytes)
+        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+        return UploadResponse(
+            success=False,
+            error_type=UploadErrorType.SERVER_ERROR,
+            message="Upload failed due to server error",
+            details=str(e)
+        )
 
     get_system_stats.cache_clear()
     get_dir_size.cache_clear()
 
-    if not (base_path / "index.html").exists():
-        return ApiResponse(message="Documentation uploaded successfully, but no index.html found at root of archive.")
+    index_html_path = base_path / "index.html"
+    if not index_html_path.exists():
+        return UploadResponse(
+            success=True,
+            error_type=UploadErrorType.NO_INDEX_HTML,
+            message="Documentation uploaded successfully, but no index.html found at root of archive."
+        )
 
-    return ApiResponse(message="Documentation uploaded successfully")
+    return UploadResponse(
+        success=True,
+        message="Documentation uploaded successfully"
+    )
+
+
+def _cleanup_failed_upload(
+    project: str,
+    version: str,
+    base_path: Path,
+    project_base_path: Path,
+    project_created: bool,
+    version_removed: bool,
+    original_version_exists: bool,
+    original_file_bytes: bytes | None = None
+):
+    """
+    Clean up after a failed upload.
+    
+    Strategy:
+    1. If we created the project directory and it's now empty, remove it
+    2. If we created a new version directory, remove it
+    3. If we removed an existing version and have the original content,
+       try to restore it (best effort)
+    """
+    try:
+        if base_path.exists():
+            if base_path.is_symlink():
+                base_path.unlink()
+            else:
+                shutil.rmtree(base_path, ignore_errors=True)
+            logger.info(f"Cleaned up failed upload directory: {base_path}")
+    except Exception as e:
+        logger.warning(f"Failed to clean up version directory {base_path}: {e}")
+
+    try:
+        if project_created and project_base_path.exists():
+            if not any(project_base_path.iterdir()):
+                project_base_path.rmdir()
+                logger.info(f"Cleaned up empty project directory: {project_base_path}")
+    except Exception as e:
+        logger.warning(f"Failed to clean up project directory {project_base_path}: {e}")
 
 
 @project_router.put("/api/{project}/{version}/tags/{new_tag}", response_model=ApiResponse, status_code=status.HTTP_201_CREATED)

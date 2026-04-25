@@ -17,8 +17,25 @@ class TokenStatus:
     reason: str
 
 
+class UploadErrorType(str, Enum):
+    CORRUPTED_ZIP = "corrupted_zip"
+    EMPTY_ZIP = "empty_zip"
+    INVALID_PATH = "invalid_path"
+    FILE_TOO_LARGE = "file_too_large"
+    UNSUPPORTED_TYPE = "unsupported_type"
+    NO_INDEX_HTML = "no_index_html"
+    EXTRACTION_FAILED = "extraction_failed"
+    SERVER_ERROR = "server_error"
+
+
 class ApiResponse(BaseModel):
     message: str
+
+
+class UploadResponse(ApiResponse):
+    success: bool = True
+    error_type: UploadErrorType | None = None
+    details: str | None = None
 
 
 class ClaimResponse(ApiResponse):
