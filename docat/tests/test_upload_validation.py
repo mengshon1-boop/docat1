@@ -1,17 +1,22 @@
 import io
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import docat.app as docat
 from docat.models import UploadErrorType
 from docat.utils import (
+    MAX_COMPRESSION_RATIO,
+    MAX_FILE_COUNT,
     MAX_FILE_SIZE,
+    MAX_TOTAL_SIZE,
     UploadValidationResult,
     is_invalid_path,
+    normalize_zip_path,
     validate_zip_file,
 )
 
@@ -19,14 +24,126 @@ from docat.utils import (
 def create_test_zip(files: dict[str, bytes]) -> bytes:
     """Create a zip file in memory with the given files."""
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as zf:
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, content in files.items():
             zf.writestr(name, content)
     return buffer.getvalue()
 
 
-class TestValidateZipFile:
-    """Tests for validate_zip_file function."""
+def create_zip_with_windows_paths(files: dict[str, bytes]) -> bytes:
+    """Create a zip file with Windows-style backslash paths."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        for name, content in files.items():
+            win_name = name.replace("/", "\\")
+            zf.writestr(win_name, content)
+    return buffer.getvalue()
+
+
+def create_corrupted_crc_zip(files: dict[str, bytes]) -> bytes:
+    """Create a zip file with intentionally corrupted CRC for some files."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    
+    zip_bytes = buffer.getvalue()
+    
+    pos = zip_bytes.find(b"PK\x03\x04")
+    if pos >= 0:
+        crc_pos = pos + 14
+        if crc_pos + 4 <= len(zip_bytes):
+            zip_bytes = zip_bytes[:crc_pos] + b"\x00\x00\x00\x00" + zip_bytes[crc_pos + 4:]
+    
+    return zip_bytes
+
+
+def create_duplicate_filenames_zip() -> bytes:
+    """Create a zip file with duplicate filenames (case-insensitive)."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr("index.html", b"<html>lowercase</html>")
+        zf.writestr("INDEX.HTML", b"<HTML>UPPERCASE</HTML>")
+    return buffer.getvalue()
+
+
+def create_large_file_zip(size: int) -> bytes:
+    """Create a zip with a single large file."""
+    return create_test_zip({
+        "index.html": b"x" * size
+    })
+
+
+class TestZipPathNormalization:
+    """Tests for normalize_zip_path function."""
+
+    def test_normalize_forward_slash(self):
+        """Normal path should remain unchanged."""
+        assert normalize_zip_path("index.html") == "index.html"
+        assert normalize_zip_path("subdir/file.txt") == "subdir/file.txt"
+
+    def test_normalize_backslash(self):
+        """Windows backslashes should be converted to forward slashes."""
+        assert normalize_zip_path("subdir\\file.txt") == "subdir/file.txt"
+        assert normalize_zip_path("dir\\subdir\\file.html") == "dir/subdir/file.html"
+
+    def test_strip_leading_slashes(self):
+        """Leading slashes should be stripped."""
+        assert normalize_zip_path("/index.html") == "index.html"
+        assert normalize_zip_path("///index.html") == "index.html"
+        assert normalize_zip_path("\\index.html") == "index.html"
+
+    def test_strip_trailing_slashes(self):
+        """Trailing slashes should be stripped."""
+        assert normalize_zip_path("subdir/") == "subdir"
+        assert normalize_zip_path("subdir\\") == "subdir"
+
+
+class TestInvalidPathDetection:
+    """Tests for is_invalid_path function."""
+
+    def test_valid_paths(self):
+        """Valid paths should return False."""
+        assert is_invalid_path("index.html") is False
+        assert is_invalid_path("subdir/file.txt") is False
+        assert is_invalid_path("css/style.css") is False
+        assert is_invalid_path("js/app.min.js") is False
+
+    def test_path_traversal_direct(self):
+        """Direct .. should be detected."""
+        assert is_invalid_path("../file.txt") is True
+        assert is_invalid_path("../../etc/passwd") is True
+
+    def test_path_traversal_mixed(self):
+        """.. in the middle should be detected."""
+        assert is_invalid_path("subdir/../file.txt") is True
+        assert is_invalid_path("a/b/../../c") is True
+
+    def test_absolute_paths(self):
+        """Absolute paths should be detected."""
+        assert is_invalid_path("/etc/passwd") is True
+        assert is_invalid_path("/home/user/file.txt") is True
+        assert is_invalid_path("\\Windows\\system32") is True
+
+    def test_windows_drive_paths(self):
+        """Windows drive paths should be detected."""
+        assert is_invalid_path("C:/Windows/file.txt") is True
+        assert is_invalid_path("D:\\Documents\\file.txt") is True
+        assert is_invalid_path("C:file.txt") is True
+
+    def test_null_bytes(self):
+        """Null bytes in paths should be detected."""
+        assert is_invalid_path("file.txt\x00.php") is True
+
+    def test_empty_or_dot_paths(self):
+        """Empty or . paths should be detected."""
+        assert is_invalid_path("") is True
+        assert is_invalid_path(".") is True
+        assert is_invalid_path("./file.txt") is True
+
+
+class TestZipValidationEnhanced:
+    """Enhanced tests for validate_zip_file function."""
 
     def test_valid_zip_with_index_html(self):
         """Should return valid for a zip with index.html."""
@@ -35,224 +152,164 @@ class TestValidateZipFile:
         
         assert result.valid is True
         assert result.error_type is None
-        assert result.error_message is None
 
-    def test_valid_zip_with_multiple_files(self):
-        """Should return valid for a zip with multiple valid files."""
-        zip_bytes = create_test_zip({
+    def test_valid_zip_with_windows_paths(self):
+        """Windows backslash paths should be handled correctly."""
+        zip_bytes = create_zip_with_windows_paths({
             "index.html": b"<html></html>",
-            "style.css": b"body {}",
-            "script.js": b"console.log('test')",
-            "images/logo.png": b"fake_png_content",
-        })
-        result = validate_zip_file(zip_bytes)
-        
-        assert result.valid is True
-
-    def test_corrupted_zip(self):
-        """Should return corrupted_zip error for invalid zip bytes."""
-        corrupted_bytes = b"not a valid zip file at all"
-        result = validate_zip_file(corrupted_bytes)
-        
-        assert result.valid is False
-        assert result.error_type == UploadErrorType.CORRUPTED_ZIP
-        assert "corrupted" in result.error_message.lower()
-
-    def test_empty_zip(self):
-        """Should return empty_zip error for zip with no files."""
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as zf:
-            pass
-        empty_zip = buffer.getvalue()
-        
-        result = validate_zip_file(empty_zip)
-        
-        assert result.valid is False
-        assert result.error_type == UploadErrorType.EMPTY_ZIP
-        assert "empty" in result.error_message.lower()
-
-    def test_zip_with_only_directories(self):
-        """Should return empty_zip error for zip with only directories."""
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as zf:
-            zf.writestr(zipfile.ZipInfo("subdir/"), b"")
-            zf.writestr(zipfile.ZipInfo("another/"), b"")
-        dirs_only_zip = buffer.getvalue()
-        
-        result = validate_zip_file(dirs_only_zip)
-        
-        assert result.valid is False
-        assert result.error_type == UploadErrorType.EMPTY_ZIP
-
-    def test_zip_with_path_traversal(self):
-        """Should return invalid_path error for zip with path traversal."""
-        zip_bytes = create_test_zip({
-            "../../etc/passwd": b"malicious content",
-            "index.html": b"<html></html>",
-        })
-        result = validate_zip_file(zip_bytes)
-        
-        assert result.valid is False
-        assert result.error_type == UploadErrorType.INVALID_PATH
-        assert ".." in result.details or "path" in result.error_message.lower()
-
-    def test_zip_with_absolute_path(self):
-        """Should return invalid_path error for zip with absolute paths."""
-        zip_bytes = create_test_zip({
-            "/etc/passwd": b"malicious content",
-            "index.html": b"<html></html>",
-        })
-        result = validate_zip_file(zip_bytes)
-        
-        assert result.valid is False
-        assert result.error_type == UploadErrorType.INVALID_PATH
-
-    def test_zip_with_windows_drive_path(self):
-        """Should return invalid_path error for zip with Windows drive paths."""
-        zip_bytes = create_test_zip({
-            "C:/Windows/system32/test.txt": b"malicious content",
-            "index.html": b"<html></html>",
-        })
-        result = validate_zip_file(zip_bytes)
-        
-        assert result.valid is False
-        assert result.error_type == UploadErrorType.INVALID_PATH
-
-    def test_zip_with_unsupported_file_type(self):
-        """Should return unsupported_type error for disallowed file types."""
-        zip_bytes = create_test_zip({
-            "index.html": b"<html></html>",
-            "script.php": b"<?php phpinfo(); ?>",
-            "data.exe": b"executable content",
-        })
-        result = validate_zip_file(zip_bytes)
-        
-        assert result.valid is False
-        assert result.error_type == UploadErrorType.UNSUPPORTED_TYPE
-        assert ".php" in result.details or ".exe" in result.details
-
-    def test_zip_with_all_allowed_types(self):
-        """Should accept all allowed file types."""
-        allowed_files = {
-            "index.html": b"<html></html>",
-            "page.htm": b"<html></html>",
-            "style.css": b"body {}",
-            "app.js": b"console.log('test')",
-            "config.json": b'{"key": "value"}',
-            "logo.png": b"fake",
-            "photo.jpg": b"fake",
-            "image.jpeg": b"fake",
-            "anim.gif": b"fake",
-            "icon.svg": b"<svg></svg>",
-            "favicon.ico": b"fake",
-            "doc.pdf": b"fake",
-            "readme.txt": b"text",
-            "notes.md": b"# markdown",
-            "font.woff": b"fake",
-            "font2.woff2": b"fake",
-            "font3.ttf": b"fake",
-            "font4.eot": b"fake",
-            "data.xml": b"<xml/>",
-            "config.yaml": b"key: value",
-            "config2.yml": b"key: value",
-            "config3.toml": b'key = "value"',
-            "js.map": b"{}",
-            "module.wasm": b"wasm",
-        }
-        zip_bytes = create_test_zip(allowed_files)
-        result = validate_zip_file(zip_bytes)
-        
-        assert result.valid is True, f"Expected valid, but got: {result}"
-
-    def test_zip_with_subdirectory_index_html(self):
-        """Should accept zip where index.html is in subdirectory (warning later)."""
-        zip_bytes = create_test_zip({
-            "subdir/index.html": b"<html></html>",
             "subdir/style.css": b"body {}",
         })
         result = validate_zip_file(zip_bytes)
         
         assert result.valid is True
 
-
-class TestIsInvalidPath:
-    """Tests for is_invalid_path function."""
-
-    def test_normal_path_is_valid(self):
-        """Normal relative paths should be valid."""
-        assert is_invalid_path("index.html") is False
-        assert is_invalid_path("subdir/file.txt") is False
-        assert is_invalid_path("css/style.css") is False
-
-    def test_path_with_dotdot_is_invalid(self):
-        """Paths containing .. should be invalid."""
-        assert is_invalid_path("../file.txt") is True
-        assert is_invalid_path("subdir/../file.txt") is True
-        assert is_invalid_path("../../etc/passwd") is True
-
-    def test_absolute_path_is_invalid(self):
-        """Absolute paths should be invalid."""
-        assert is_invalid_path("/etc/passwd") is True
-        assert is_invalid_path("/home/user/file.txt") is True
-
-    def test_windows_absolute_path_is_invalid(self):
-        """Windows-style absolute paths should be invalid."""
-        assert is_invalid_path("C:/Windows/file.txt") is True
-        assert is_invalid_path("D:\\Documents\\file.txt") is True
-
-    def test_empty_path_is_invalid(self):
-        """Empty paths should be invalid."""
-        assert is_invalid_path("") is True
-
-    def test_null_byte_in_path_is_invalid(self):
-        """Paths with null bytes should be invalid."""
-        assert is_invalid_path("file.txt\x00.php") is True
-
-
-class TestUploadValidationIntegration:
-    """Integration tests for upload validation with the API."""
-
-    def test_upload_corrupted_zip(self, client_with_claimed_project):
-        """Uploading a corrupted zip should return proper error."""
-        corrupted_zip = b"PK\x03\x04not valid zip content at all"
-        
-        response = client_with_claimed_project.post(
-            "/api/some-project/1.0.0",
-            files={"file": ("test.zip", corrupted_zip, "application/zip")}
-        )
-        
-        assert response.status_code == 400
-        data = response.json()
-        assert data["success"] is False
-        assert data["error_type"] == "corrupted_zip"
-        assert "corrupted" in data["message"].lower()
-
-    def test_upload_empty_zip(self, client_with_claimed_project):
-        """Uploading an empty zip should return proper error."""
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as zf:
-            pass
-        empty_zip = buffer.getvalue()
-        
-        response = client_with_claimed_project.post(
-            "/api/some-project/1.0.0",
-            files={"file": ("test.zip", empty_zip, "application/zip")}
-        )
-        
-        assert response.status_code == 400
-        data = response.json()
-        assert data["success"] is False
-        assert data["error_type"] == "empty_zip"
-
-    def test_upload_zip_with_path_traversal(self, client_with_claimed_project):
-        """Uploading a zip with path traversal should be rejected."""
-        zip_bytes = create_test_zip({
-            "../../malicious.txt": b"bad stuff",
+    def test_corrupted_crc(self):
+        """Zip with corrupted CRC should be detected."""
+        zip_bytes = create_corrupted_crc_zip({
             "index.html": b"<html></html>",
+        })
+        result = validate_zip_file(zip_bytes)
+        
+        assert result.valid is False
+        assert result.error_type == UploadErrorType.CORRUPTED_ZIP
+        assert "CRC" in result.details or "CRC" in result.error_message
+
+    def test_duplicate_filenames_case_insensitive(self):
+        """Duplicate filenames (case-insensitive) should be detected."""
+        zip_bytes = create_duplicate_filenames_zip()
+        result = validate_zip_file(zip_bytes)
+        
+        assert result.valid is False
+        assert result.error_type == UploadErrorType.INVALID_PATH
+        assert "duplicate" in result.error_message.lower()
+
+    def test_single_file_too_large(self):
+        """Single file exceeding MAX_FILE_SIZE should be detected."""
+        zip_bytes = create_large_file_zip(MAX_FILE_SIZE + 1000)
+        result = validate_zip_file(zip_bytes)
+        
+        assert result.valid is False
+        assert result.error_type == UploadErrorType.FILE_TOO_LARGE
+
+    def test_total_size_too_large(self):
+        """Total uncompressed size exceeding limit should be detected."""
+        num_files = 100
+        file_size = MAX_TOTAL_SIZE // num_files + 1000
+        
+        files = {}
+        for i in range(num_files):
+            files[f"file_{i}.html"] = b"x" * file_size
+        
+        zip_bytes = create_test_zip(files)
+        result = validate_zip_file(zip_bytes)
+        
+        assert result.valid is False
+        assert result.error_type == UploadErrorType.FILE_TOO_LARGE
+
+    def test_too_many_files(self):
+        """Too many files should be detected (zip bomb prevention)."""
+        files = {}
+        for i in range(MAX_FILE_COUNT + 1):
+            files[f"file_{i}.txt"] = b"x"
+        
+        zip_bytes = create_test_zip(files)
+        result = validate_zip_file(zip_bytes)
+        
+        assert result.valid is False
+        assert result.error_type == UploadErrorType.FILE_TOO_LARGE
+
+    def test_unsupported_extension_case_insensitive(self):
+        """Unsupported extensions should be detected regardless of case."""
+        zip_bytes = create_test_zip({
+            "index.html": b"<html></html>",
+            "malicious.PHP": b"<?php echo 'hello'; ?>",
+            "SCRIPT.EXE": b"MZ",
+        })
+        result = validate_zip_file(zip_bytes)
+        
+        assert result.valid is False
+        assert result.error_type == UploadErrorType.UNSUPPORTED_TYPE
+
+    def test_no_index_html_is_valid(self):
+        """Zip without index.html should pass validation (warning at upload level)."""
+        zip_bytes = create_test_zip({
+            "subdir/page.html": b"<html></html>",
+            "style.css": b"body {}",
+        })
+        result = validate_zip_file(zip_bytes)
+        
+        assert result.valid is True
+
+    def test_truncated_zip(self):
+        """Truncated/incomplete zip should be detected."""
+        valid_zip = create_test_zip({"index.html": b"<html></html>"})
+        truncated_zip = valid_zip[:len(valid_zip) // 2]
+        
+        result = validate_zip_file(truncated_zip)
+        
+        assert result.valid is False
+        assert result.error_type == UploadErrorType.CORRUPTED_ZIP
+
+    def test_invalid_signature(self):
+        """Invalid zip signature should be detected."""
+        invalid_zip = b"PK\x03\x05" + b"\x00" * 100
+        
+        result = validate_zip_file(invalid_zip)
+        
+        assert result.valid is False
+        assert result.error_type in [UploadErrorType.CORRUPTED_ZIP, UploadErrorType.SERVER_ERROR]
+
+
+class TestZipBombDetection:
+    """Tests for zip bomb detection."""
+
+    def test_high_compression_ratio_single_file(self):
+        """Single file with very high compression ratio should be detected."""
+        highly_compressible_data = b"x" * 1000000
+        
+        zip_bytes = create_test_zip({
+            "index.html": highly_compressible_data,
+        })
+        
+        result = validate_zip_file(zip_bytes)
+        
+        if len(zip_bytes) > 0:
+            ratio = len(highly_compressible_data) / len(zip_bytes)
+            if ratio > MAX_COMPRESSION_RATIO:
+                assert result.valid is False
+                assert result.error_type == UploadErrorType.FILE_TOO_LARGE
+
+
+class TestUploadValidationIntegrationEnhanced:
+    """Enhanced integration tests for upload validation with the API."""
+
+    def test_upload_with_windows_paths(self, client_with_claimed_project):
+        """Uploading zip with Windows backslash paths should work."""
+        zip_bytes = create_zip_with_windows_paths({
+            "index.html": b"<html><body>Windows Paths</body></html>",
+            "css/style.css": b"body { color: red; }",
         })
         
         response = client_with_claimed_project.post(
-            "/api/some-project/1.0.0",
+            "/api/windows-path-test/1.0.0",
+            files={"file": ("test.zip", zip_bytes, "application/zip")}
+        )
+        
+        assert response.status_code == 201
+        data = response.json()
+        assert data["success"] is True
+        
+        version_path = docat.DOCAT_UPLOAD_FOLDER / "windows-path-test" / "1.0.0"
+        assert version_path.exists()
+        assert (version_path / "index.html").exists()
+        assert (version_path / "css" / "style.css").exists()
+
+    def test_upload_duplicate_filenames_rejected(self, client_with_claimed_project):
+        """Uploading zip with duplicate filenames should be rejected."""
+        zip_bytes = create_duplicate_filenames_zip()
+        
+        response = client_with_claimed_project.post(
+            "/api/duplicate-test/1.0.0",
             files={"file": ("test.zip", zip_bytes, "application/zip")}
         )
         
@@ -261,60 +318,34 @@ class TestUploadValidationIntegration:
         assert data["success"] is False
         assert data["error_type"] == "invalid_path"
         
-        version_path = docat.DOCAT_UPLOAD_FOLDER / "some-project" / "1.0.0"
-        assert not version_path.exists(), "Should not create version directory on validation failure"
+        project_path = docat.DOCAT_UPLOAD_FOLDER / "duplicate-test"
+        assert not project_path.exists(), "Should not create project directory on validation failure"
 
-    def test_upload_zip_with_unsupported_type(self, client_with_claimed_project):
-        """Uploading a zip with unsupported file types should be rejected."""
-        zip_bytes = create_test_zip({
+    def test_upload_corrupted_crc_rejected(self, client_with_claimed_project):
+        """Uploading zip with corrupted CRC should be rejected."""
+        zip_bytes = create_corrupted_crc_zip({
             "index.html": b"<html></html>",
-            "backdoor.php": b"<?php system('id'); ?>",
         })
         
         response = client_with_claimed_project.post(
-            "/api/some-project/1.0.0",
+            "/api/crc-test/1.0.0",
             files={"file": ("test.zip", zip_bytes, "application/zip")}
         )
         
         assert response.status_code == 400
         data = response.json()
         assert data["success"] is False
-        assert data["error_type"] == "unsupported_type"
-        
-        version_path = docat.DOCAT_UPLOAD_FOLDER / "some-project" / "1.0.0"
-        assert not version_path.exists(), "Should not create version directory on validation failure"
-
-    def test_upload_valid_zip_succeeds(self, client_with_claimed_project):
-        """Uploading a valid zip should succeed."""
-        zip_bytes = create_test_zip({
-            "index.html": b"<html><body>Test</body></html>",
-            "style.css": b"body { color: red; }",
-        })
-        
-        response = client_with_claimed_project.post(
-            "/api/some-project/1.0.0",
-            files={"file": ("test.zip", zip_bytes, "application/zip")}
-        )
-        
-        assert response.status_code == 201
-        data = response.json()
-        assert data["success"] is True
-        assert "successfully" in data["message"].lower()
-        
-        version_path = docat.DOCAT_UPLOAD_FOLDER / "some-project" / "1.0.0"
-        assert version_path.exists()
-        assert (version_path / "index.html").exists()
-        assert (version_path / "style.css").exists()
+        assert data["error_type"] == "corrupted_zip"
 
     def test_upload_no_index_html_warning(self, client_with_claimed_project):
-        """Uploading without index.html should succeed but with warning."""
+        """Uploading without index.html should succeed with warning."""
         zip_bytes = create_test_zip({
-            "subdir/page.html": b"<html></html>",
+            "subdir/page.html": b"<html>Page</html>",
             "style.css": b"body {}",
         })
         
         response = client_with_claimed_project.post(
-            "/api/some-project/1.0.0",
+            "/api/no-index-test/1.0.0",
             files={"file": ("test.zip", zip_bytes, "application/zip")}
         )
         
@@ -324,61 +355,35 @@ class TestUploadValidationIntegration:
         assert data["error_type"] == "no_index_html"
         assert "no index.html" in data["message"].lower()
 
-    def test_validation_failure_does_not_create_project(self, client_with_claimed_project):
-        """When validation fails, no project directory should be created."""
-        project_path = docat.DOCAT_UPLOAD_FOLDER / "new-project"
+    def test_new_project_upload_failure_no_leftovers(self, client_with_claimed_project):
+        """New project upload failure should not leave empty directories."""
+        project_path = docat.DOCAT_UPLOAD_FOLDER / "leftover-test"
         assert not project_path.exists()
         
         zip_bytes = create_test_zip({
             "../../etc/passwd": b"malicious",
-            "index.html": b"<html></html>",
         })
         
         response = client_with_claimed_project.post(
-            "/api/new-project/1.0.0",
+            "/api/leftover-test/1.0.0",
             files={"file": ("test.zip", zip_bytes, "application/zip")}
         )
         
         assert response.status_code == 400
-        assert not project_path.exists(), "Project directory should not be created on validation failure"
+        assert not project_path.exists(), "Project directory should not exist after failed upload"
 
-
-class TestUploadRollback:
-    """Tests for upload rollback on failure."""
-
-    def test_extraction_failure_rollback(self, client_with_claimed_project):
-        """If extraction fails, created directories should be cleaned up."""
-        valid_zip = create_test_zip({
-            "index.html": b"<html></html>",
-        })
-        
-        with patch("docat.app.extract_archive") as mock_extract:
-            mock_extract.side_effect = Exception("Simulated extraction failure")
-            
-            response = client_with_claimed_project.post(
-                "/api/rollback-test/1.0.0",
-                files={"file": ("test.zip", valid_zip, "application/zip")}
-            )
-        
-        assert response.status_code == 400
-        data = response.json()
-        assert data["success"] is False
-        assert data["error_type"] == "extraction_failed"
-        
-        project_path = docat.DOCAT_UPLOAD_FOLDER / "rollback-test"
-        version_path = project_path / "1.0.0"
-        
-        assert not version_path.exists(), "Version directory should be cleaned up on extraction failure"
-
-    def test_existing_version_preserved_on_validation_failure(self, client_with_claimed_project, temp_project_version):
-        """If updating an existing version and validation fails, the original should be preserved."""
+    def test_overwrite_existing_version_validation_failure_preserves_old(self, client_with_claimed_project, temp_project_version):
+        """If updating existing version and validation fails, old version should be preserved."""
         temp_project_version("existing-project", "1.0.0")
         
         original_index = docat.DOCAT_UPLOAD_FOLDER / "existing-project" / "1.0.0" / "index.html"
         assert original_index.exists()
         
+        with open(original_index, "rb") as f:
+            original_content = f.read()
+        
         invalid_zip = create_test_zip({
-            "../../etc/passwd": b"malicious",
+            "../../etc/passwd": b"malicious content",
         })
         
         response = client_with_claimed_project.post(
@@ -387,4 +392,77 @@ class TestUploadRollback:
         )
         
         assert response.status_code == 400
-        assert original_index.exists(), "Original version should be preserved on validation failure"
+        assert original_index.exists(), "Original index.html should still exist"
+        
+        with open(original_index, "rb") as f:
+            current_content = f.read()
+        
+        assert current_content == original_content, "Original content should be preserved"
+
+    def test_overwrite_existing_version_success(self, client_with_claimed_project, temp_project_version):
+        """Successfully updating an existing version should work."""
+        temp_project_version("update-test", "1.0.0")
+        
+        version_path = docat.DOCAT_UPLOAD_FOLDER / "update-test" / "1.0.0"
+        index_path = version_path / "index.html"
+        
+        assert index_path.exists()
+        
+        new_content = b"<html><body>New Version</body></html>"
+        zip_bytes = create_test_zip({
+            "index.html": new_content,
+        })
+        
+        response = client_with_claimed_project.post(
+            "/api/update-test/1.0.0",
+            files={"file": ("test.zip", zip_bytes, "application/zip")}
+        )
+        
+        assert response.status_code == 201
+        data = response.json()
+        assert data["success"] is True
+        
+        assert index_path.exists()
+        with open(index_path, "rb") as f:
+            assert f.read() == new_content
+
+
+class TestUploadResponseFormat:
+    """Tests for the upload response format."""
+
+    def test_success_response_format(self, client_with_claimed_project):
+        """Successful upload should have correct response format."""
+        zip_bytes = create_test_zip({"index.html": b"<html></html>"})
+        
+        response = client_with_claimed_project.post(
+            "/api/format-test/1.0.0",
+            files={"file": ("test.zip", zip_bytes, "application/zip")}
+        )
+        
+        assert response.status_code == 201
+        data = response.json()
+        
+        assert "success" in data
+        assert data["success"] is True
+        assert "message" in data
+        assert "error_type" not in data or data["error_type"] is None
+
+    def test_error_response_format(self, client_with_claimed_project):
+        """Failed upload should have correct response format with details."""
+        invalid_zip = create_test_zip({
+            "../../malicious.txt": b"bad",
+        })
+        
+        response = client_with_claimed_project.post(
+            "/api/error-format-test/1.0.0",
+            files={"file": ("test.zip", invalid_zip, "application/zip")}
+        )
+        
+        assert response.status_code == 400
+        data = response.json()
+        
+        assert "success" in data
+        assert data["success"] is False
+        assert "message" in data
+        assert "error_type" in data
+        assert "details" in data

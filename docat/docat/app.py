@@ -51,6 +51,7 @@ from docat.utils import (
     compare_versions,
     create_symlink,
     extract_archive,
+    extract_archive_safely,
     get_all_projects,
     get_dir_size,
     get_file_list,
@@ -486,55 +487,98 @@ def upload(
                 details=validation_result.details
             )
 
-    version_removed = False
-    if original_version_exists:
-        try:
-            remove_docs(project, version, DOCAT_UPLOAD_FOLDER)
-            version_removed = True
-        except Exception as e:
-            logger.exception("Failed to remove existing version")
-            response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-            return UploadResponse(
-                success=False,
-                error_type=UploadErrorType.SERVER_ERROR,
-                message="Failed to update existing version",
-                details=str(e)
-            )
-
-    project_created = False
+    temp_dir = None
     try:
-        base_path.mkdir(parents=True, exist_ok=True)
-        if not project_base_path.exists():
-            project_base_path.mkdir(parents=True, exist_ok=True)
-            project_created = True
-
-        if file.filename.endswith('.zip'):
-            target_file = base_path / str(file.filename)
-            with target_file.open("wb") as buffer:
-                buffer.write(file_bytes)
-
-            try:
-                extract_archive(target_file, base_path)
-            except Exception as e:
-                logger.exception(f"Failed to extract zip file: {target_file}")
-                _cleanup_failed_upload(project, version, base_path, project_base_path, 
-                                       project_created, version_removed, original_version_exists, file_bytes)
-                response.status_code = status.HTTP_400_BAD_REQUEST
-                return UploadResponse(
-                    success=False,
-                    error_type=UploadErrorType.EXTRACTION_FAILED,
-                    message="Failed to extract zip file",
-                    details=str(e)
-                )
-        else:
-            target_file = base_path / str(file.filename)
-            with target_file.open("wb") as buffer:
-                buffer.write(file_bytes)
+        with tempfile.TemporaryDirectory(prefix="docat_upload_") as temp_dir:
+            temp_path = Path(temp_dir)
+            extraction_temp = temp_path / "extracted"
+            
+            if file.filename.endswith('.zip'):
+                extraction_result = extract_archive_safely(file_bytes, extraction_temp)
+                if not extraction_result.valid:
+                    response.status_code = status.HTTP_400_BAD_REQUEST
+                    return UploadResponse(
+                        success=False,
+                        error_type=extraction_result.error_type,
+                        message=extraction_result.error_message or "Extraction failed",
+                        details=extraction_result.details
+                    )
+                
+                index_html_found = (extraction_temp / "index.html").exists()
+                
+                if not original_version_exists:
+                    project_base_path.mkdir(parents=True, exist_ok=True)
+                
+                final_temp = temp_path / "final"
+                shutil.copytree(extraction_temp, final_temp)
+                
+                if original_version_exists:
+                    backup_path = temp_path / "backup"
+                    try:
+                        shutil.move(str(base_path), str(backup_path))
+                    except Exception as e:
+                        logger.error(f"Failed to backup existing version: {e}")
+                        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+                        return UploadResponse(
+                            success=False,
+                            error_type=UploadErrorType.SERVER_ERROR,
+                            message="Failed to update existing version",
+                            details=str(e)
+                        )
+                    
+                    try:
+                        shutil.move(str(final_temp), str(base_path))
+                    except Exception as e:
+                        logger.error(f"Failed to move new version into place: {e}")
+                        try:
+                            shutil.move(str(backup_path), str(base_path))
+                        except Exception as restore_error:
+                            logger.error(f"CRITICAL: Failed to restore backup: {restore_error}")
+                        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+                        return UploadResponse(
+                            success=False,
+                            error_type=UploadErrorType.SERVER_ERROR,
+                            message="Failed to complete upload",
+                            details=str(e)
+                        )
+                else:
+                    try:
+                        shutil.move(str(final_temp), str(base_path))
+                    except Exception as e:
+                        logger.error(f"Failed to move new version into place: {e}")
+                        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+                        return UploadResponse(
+                            success=False,
+                            error_type=UploadErrorType.SERVER_ERROR,
+                            message="Failed to complete upload",
+                            details=str(e)
+                        )
+            else:
+                if not original_version_exists:
+                    project_base_path.mkdir(parents=True, exist_ok=True)
+                
+                if original_version_exists:
+                    try:
+                        remove_docs(project, version, DOCAT_UPLOAD_FOLDER)
+                    except Exception as e:
+                        logger.exception("Failed to remove existing version")
+                        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+                        return UploadResponse(
+                            success=False,
+                            error_type=UploadErrorType.SERVER_ERROR,
+                            message="Failed to update existing version",
+                            details=str(e)
+                        )
+                
+                base_path.mkdir(parents=True, exist_ok=True)
+                target_file = base_path / str(file.filename)
+                with target_file.open("wb") as buffer:
+                    buffer.write(file_bytes)
+                
+                index_html_found = (base_path / "index.html").exists()
 
     except Exception as e:
         logger.exception("Failed to complete upload")
-        _cleanup_failed_upload(project, version, base_path, project_base_path,
-                               project_created, version_removed, original_version_exists, file_bytes)
         response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
         return UploadResponse(
             success=False,
@@ -546,8 +590,7 @@ def upload(
     get_system_stats.cache_clear()
     get_dir_size.cache_clear()
 
-    index_html_path = base_path / "index.html"
-    if not index_html_path.exists():
+    if not index_html_found:
         return UploadResponse(
             success=True,
             error_type=UploadErrorType.NO_INDEX_HTML,
@@ -558,44 +601,6 @@ def upload(
         success=True,
         message="Documentation uploaded successfully"
     )
-
-
-def _cleanup_failed_upload(
-    project: str,
-    version: str,
-    base_path: Path,
-    project_base_path: Path,
-    project_created: bool,
-    version_removed: bool,
-    original_version_exists: bool,
-    original_file_bytes: bytes | None = None
-):
-    """
-    Clean up after a failed upload.
-    
-    Strategy:
-    1. If we created the project directory and it's now empty, remove it
-    2. If we created a new version directory, remove it
-    3. If we removed an existing version and have the original content,
-       try to restore it (best effort)
-    """
-    try:
-        if base_path.exists():
-            if base_path.is_symlink():
-                base_path.unlink()
-            else:
-                shutil.rmtree(base_path, ignore_errors=True)
-            logger.info(f"Cleaned up failed upload directory: {base_path}")
-    except Exception as e:
-        logger.warning(f"Failed to clean up version directory {base_path}: {e}")
-
-    try:
-        if project_created and project_base_path.exists():
-            if not any(project_base_path.iterdir()):
-                project_base_path.rmdir()
-                logger.info(f"Cleaned up empty project directory: {project_base_path}")
-    except Exception as e:
-        logger.warning(f"Failed to clean up project directory {project_base_path}: {e}")
 
 
 @project_router.put("/api/{project}/{version}/tags/{new_tag}", response_model=ApiResponse, status_code=status.HTTP_201_CREATED)

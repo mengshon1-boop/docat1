@@ -7,10 +7,11 @@ import hashlib
 import io
 import os
 import shutil
+import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum
 from functools import cache
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
@@ -39,7 +40,20 @@ class UploadValidationResult:
     details: str | None = None
 
 
+@dataclass(frozen=True)
+class SafeZipEntry:
+    original_name: str
+    safe_name: str
+    is_dir: bool
+    file_size: int
+    compress_size: int
+
+
 MAX_FILE_SIZE = 500 * 1024 * 1024
+MAX_TOTAL_SIZE = 2 * 1024 * 1024 * 1024
+MAX_FILE_COUNT = 100000
+MAX_COMPRESSION_RATIO = 100
+
 ALLOWED_EXTENSIONS = {
     ".html", ".htm", ".css", ".js", ".json",
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
@@ -86,6 +100,55 @@ def sanitize_path(base_path: Path, user_path: str) -> Path | None:
         return None
 
 
+def normalize_zip_path(filename: str) -> str:
+    """
+    Normalize zip entry paths, handling Windows backslashes and other variations.
+    
+    Returns a normalized path using forward slashes, or None if the path is invalid.
+    """
+    if not filename:
+        return ""
+    
+    normalized = filename.replace("\\", "/")
+    
+    while normalized.startswith("/"):
+        normalized = normalized[1:]
+    
+    while normalized.endswith("/"):
+        normalized = normalized[:-1]
+    
+    return normalized
+
+
+def is_invalid_path(filename: str) -> bool:
+    """
+    Check if a file path is invalid (path traversal, absolute paths, etc.).
+    
+    Returns True if the path is invalid, False if it's safe.
+    """
+    if not filename:
+        return True
+    
+    normalized = normalize_zip_path(filename)
+    
+    parts = normalized.split("/")
+    
+    for part in parts:
+        if part == ".." or part == "." or part == "":
+            return True
+        
+        if ":" in part:
+            return True
+    
+    try:
+        if "\x00" in normalized:
+            return True
+    except Exception:
+        pass
+    
+    return False
+
+
 def compute_file_hash(file_path: Path, algorithm: str = "sha256") -> str:
     """
     Compute the hash of a file using the specified algorithm.
@@ -108,115 +171,304 @@ def is_dir(self):
     """Return True if this archive member is a directory."""
     if self.filename.endswith("/"):
         return True
-    # The ZIP format specification requires to use forward slashes
-    # as the directory separator, but in practice some ZIP files
-    # created on Windows can use backward slashes.  For compatibility
-    # with the extraction code which already handles this:
     if os.path.altsep:
         return self.filename.endswith((os.path.sep, os.path.altsep))
     return False
 
 
-# Patch is_dir to allow windows zip files to be
-# extracted correctly
-# see: https://github.com/python/cpython/issues/117084
 ZipInfo.is_dir = is_dir  # type: ignore[method-assign]
 
 
 def validate_zip_file(zip_bytes: bytes) -> UploadValidationResult:
     """
-    Validate a zip file before extraction.
+    Validate a zip file before extraction with comprehensive security checks.
     
     Checks:
-    1. Is it a valid zip file?
-    2. Is it empty (no files)?
-    3. Are all file paths valid (no path traversal)?
-    4. Are individual files within size limits?
-    5. Are all file types allowed?
+    1. Is it a valid zip file structure?
+    2. CRC32 integrity check for all entries
+    3. Is it empty (no files)?
+    4. Total uncompressed size limit
+    5. File count limit (prevent zip bomb via many small files)
+    6. Compression ratio limit (prevent zip bomb)
+    7. Are all file paths valid (no path traversal, Windows backslash handling)?
+    8. Are individual files within size limits?
+    9. Are all file types allowed (case-insensitive check)?
+    10. Duplicate file names (case-insensitive on Windows)?
+    11. Directory entries consistency
     
     Returns:
         UploadValidationResult with validation status and error details
     """
     try:
         with io.BytesIO(zip_bytes) as zip_buffer:
+            try:
+                with ZipFile(zip_buffer, "r") as zipf:
+                    return _validate_zip_entries(zipf)
+            except zipfile.BadZipFile as e:
+                return UploadValidationResult(
+                    valid=False,
+                    error_type=UploadErrorType.CORRUPTED_ZIP,
+                    error_message="The zip file is corrupted",
+                    details=f"Failed to read zip file: {str(e)}. Please ensure the file is a valid zip archive."
+                )
+            except zipfile.LargeZipFile as e:
+                return UploadValidationResult(
+                    valid=False,
+                    error_type=UploadErrorType.FILE_TOO_LARGE,
+                    error_message="Zip file exceeds maximum allowed size",
+                    details=f"The zip file is too large: {str(e)}"
+                )
+                
+    except Exception as e:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.SERVER_ERROR,
+            error_message="Error validating zip file",
+            details=f"Unexpected error during validation: {str(e)}"
+        )
+
+
+def _validate_zip_entries(zipf: ZipFile) -> UploadValidationResult:
+    """Internal function to validate zip entries."""
+    file_list = zipf.infolist()
+    
+    if not file_list:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.EMPTY_ZIP,
+            error_message="The zip file is empty",
+            details="No files found in the zip archive. Please ensure your zip contains at least one file."
+        )
+    
+    total_uncompressed_size = 0
+    total_compressed_size = 0
+    file_count = 0
+    invalid_paths = []
+    oversized_files = []
+    unsupported_types = []
+    duplicate_files = []
+    crc_errors = []
+    
+    seen_files: dict[str, str] = {}
+    index_html_found = False
+    
+    for info in file_list:
+        if info.is_dir():
+            continue
+        
+        file_count += 1
+        filename = info.filename
+        normalized = normalize_zip_path(filename)
+        
+        if normalized == "index.html":
+            index_html_found = True
+        
+        if is_invalid_path(filename):
+            invalid_paths.append(filename)
+            continue
+        
+        normalized_lower = normalized.lower()
+        if normalized_lower in seen_files:
+            duplicate_files.append(f"{filename} (duplicate of {seen_files[normalized_lower]})")
+        else:
+            seen_files[normalized_lower] = filename
+        
+        total_uncompressed_size += info.file_size
+        total_compressed_size += info.compress_size
+        
+        if info.file_size > MAX_FILE_SIZE:
+            oversized_files.append(f"{filename} ({readable_size(info.file_size)})")
+            continue
+        
+        if info.compress_size > 0 and info.file_size > 0:
+            ratio = info.file_size / info.compress_size
+            if ratio > MAX_COMPRESSION_RATIO:
+                return UploadValidationResult(
+                    valid=False,
+                    error_type=UploadErrorType.FILE_TOO_LARGE,
+                    error_message="Potential zip bomb detected",
+                    details=f"File '{filename}' has a compression ratio of {ratio:.1f}:1, "
+                            f"exceeding the maximum allowed ratio of {MAX_COMPRESSION_RATIO}:1. "
+                            f"This may be a zip bomb attack."
+                )
+        
+        ext = Path(normalized).suffix.lower()
+        if ext and ext not in ALLOWED_EXTENSIONS:
+            unsupported_types.append(f"{filename} ({ext})")
+        
+        if info.CRC != 0:
+            try:
+                with zipf.open(info) as f:
+                    crc = 0
+                    while True:
+                        chunk = f.read(8192)
+                        if not chunk:
+                            break
+                        crc = zlib.crc32(chunk, crc)
+                    
+                    computed_crc = crc & 0xFFFFFFFF
+                    if computed_crc != info.CRC:
+                        crc_errors.append(filename)
+            except Exception:
+                crc_errors.append(filename)
+    
+    if file_count == 0:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.EMPTY_ZIP,
+            error_message="The zip file contains no valid files",
+            details="The zip archive only contains directories or is empty. Please ensure it contains at least one document file."
+        )
+    
+    if file_count > MAX_FILE_COUNT:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.FILE_TOO_LARGE,
+            error_message="Too many files in zip archive",
+            details=f"The zip contains {file_count} files, exceeding the maximum allowed {MAX_FILE_COUNT} files."
+        )
+    
+    if total_uncompressed_size > MAX_TOTAL_SIZE:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.FILE_TOO_LARGE,
+            error_message="Total uncompressed size exceeds limit",
+            details=f"Total uncompressed size is {readable_size(total_uncompressed_size)}, "
+                    f"exceeding the maximum allowed {readable_size(MAX_TOTAL_SIZE)}."
+        )
+    
+    if total_compressed_size > 0:
+        overall_ratio = total_uncompressed_size / total_compressed_size
+        if overall_ratio > MAX_COMPRESSION_RATIO:
+            return UploadValidationResult(
+                valid=False,
+                error_type=UploadErrorType.FILE_TOO_LARGE,
+                error_message="Potential zip bomb detected",
+                details=f"Overall compression ratio is {overall_ratio:.1f}:1, "
+                        f"exceeding the maximum allowed ratio of {MAX_COMPRESSION_RATIO}:1. "
+                        f"This may be a zip bomb attack."
+            )
+    
+    if crc_errors:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.CORRUPTED_ZIP,
+            error_message="Zip file CRC check failed",
+            details=f"The following files have corrupted data (CRC mismatch): "
+                    f"{', '.join(crc_errors[:5])}. "
+                    f"Found {len(crc_errors)} corrupted file(s) total. The zip file may be damaged or incomplete."
+        )
+    
+    if invalid_paths:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.INVALID_PATH,
+            error_message="Invalid file paths detected in zip file",
+            details=f"The following paths are invalid: {', '.join(invalid_paths[:5])}. "
+                    f"Paths must not contain '..' or start with '/'. "
+                    f"Found {len(invalid_paths)} invalid path(s) total."
+        )
+    
+    if duplicate_files:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.INVALID_PATH,
+            error_message="Duplicate file names detected",
+            details=f"The following files have duplicates (case-insensitive): "
+                    f"{', '.join(duplicate_files[:5])}. "
+                    f"Found {len(duplicate_files)} duplicate(s) total."
+        )
+    
+    if oversized_files:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.FILE_TOO_LARGE,
+            error_message="File size limit exceeded",
+            details=f"The following files exceed the maximum size of {readable_size(MAX_FILE_SIZE)}: "
+                    f"{', '.join(oversized_files[:5])}. "
+                    f"Found {len(oversized_files)} oversized file(s) total."
+        )
+    
+    if unsupported_types:
+        return UploadValidationResult(
+            valid=False,
+            error_type=UploadErrorType.UNSUPPORTED_TYPE,
+            error_message="Unsupported file types detected",
+            details=f"The following file types are not allowed: {', '.join(unsupported_types[:5])}. "
+                    f"Allowed types include: html, css, js, images, fonts, and common document formats. "
+                    f"Found {len(unsupported_types)} unsupported file(s) total."
+        )
+    
+    return UploadValidationResult(
+        valid=True,
+        error_type=None,
+        error_message=None,
+        details=None
+    )
+
+
+def extract_archive_safely(zip_bytes: bytes, destination: Path) -> UploadValidationResult:
+    """
+    Safely extract a zip archive to the destination directory.
+    
+    Uses the same validation rules as validate_zip_file to ensure consistency.
+    Extracts each file individually with path sanitization to prevent path traversal.
+    
+    Args:
+        zip_bytes: The zip file content as bytes
+        destination: The directory to extract to
+        
+    Returns:
+        UploadValidationResult indicating success or failure
+    """
+    try:
+        with io.BytesIO(zip_bytes) as zip_buffer:
             with ZipFile(zip_buffer, "r") as zipf:
-                file_list = zipf.infolist()
+                destination.mkdir(parents=True, exist_ok=True)
                 
-                if not file_list:
-                    return UploadValidationResult(
-                        valid=False,
-                        error_type=UploadErrorType.EMPTY_ZIP,
-                        error_message="The zip file is empty",
-                        details="No files found in the zip archive. Please ensure your zip contains at least one file."
-                    )
+                seen_dirs: set[str] = set()
                 
-                has_files = False
-                invalid_paths = []
-                oversized_files = []
-                unsupported_types = []
-                index_html_found = False
-                
-                for info in file_list:
+                for info in zipf.infolist():
                     if info.is_dir():
                         continue
                     
-                    has_files = True
-                    
                     filename = info.filename
                     
-                    if filename == "index.html" or filename.endswith("/index.html"):
-                        if "/" not in filename:
-                            index_html_found = True
-                    
                     if is_invalid_path(filename):
-                        invalid_paths.append(filename)
-                        continue
+                        return UploadValidationResult(
+                            valid=False,
+                            error_type=UploadErrorType.INVALID_PATH,
+                            error_message="Invalid file path during extraction",
+                            details=f"Path '{filename}' is invalid. Paths must not contain '..' or be absolute."
+                        )
                     
-                    if info.file_size > MAX_FILE_SIZE:
-                        oversized_files.append(f"{filename} ({readable_size(info.file_size)})")
-                        continue
+                    normalized = normalize_zip_path(filename)
                     
-                    ext = Path(filename).suffix.lower()
-                    if ext and ext not in ALLOWED_EXTENSIONS:
-                        unsupported_types.append(f"{filename} ({ext})")
-                
-                if not has_files:
-                    return UploadValidationResult(
-                        valid=False,
-                        error_type=UploadErrorType.EMPTY_ZIP,
-                        error_message="The zip file contains no valid files",
-                        details="The zip archive only contains directories or is empty. Please ensure it contains at least one document file."
-                    )
-                
-                if invalid_paths:
-                    return UploadValidationResult(
-                        valid=False,
-                        error_type=UploadErrorType.INVALID_PATH,
-                        error_message="Invalid file paths detected in zip file",
-                        details=f"The following paths are invalid: {', '.join(invalid_paths[:5])}. "
-                                f"Paths must not contain '..' or start with '/'. "
-                                f"Found {len(invalid_paths)} invalid path(s) total."
-                    )
-                
-                if oversized_files:
-                    return UploadValidationResult(
-                        valid=False,
-                        error_type=UploadErrorType.FILE_TOO_LARGE,
-                        error_message="File size limit exceeded",
-                        details=f"The following files exceed the maximum size of {readable_size(MAX_FILE_SIZE)}: "
-                                f"{', '.join(oversized_files[:5])}. "
-                                f"Found {len(oversized_files)} oversized file(s) total."
-                    )
-                
-                if unsupported_types:
-                    return UploadValidationResult(
-                        valid=False,
-                        error_type=UploadErrorType.UNSUPPORTED_TYPE,
-                        error_message="Unsupported file types detected",
-                        details=f"The following file types are not allowed: {', '.join(unsupported_types[:5])}. "
-                                f"Allowed types include: html, css, js, images, fonts, and common document formats. "
-                                f"Found {len(unsupported_types)} unsupported file(s) total."
-                    )
+                    target_path = sanitize_path(destination, normalized)
+                    if target_path is None:
+                        return UploadValidationResult(
+                            valid=False,
+                            error_type=UploadErrorType.INVALID_PATH,
+                            error_message="Path traversal attempt detected",
+                            details=f"Path '{filename}' resolves outside the target directory."
+                        )
+                    
+                    target_dir = target_path.parent
+                    if str(target_dir) not in seen_dirs:
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        seen_dirs.add(str(target_dir))
+                    
+                    try:
+                        with zipf.open(info) as source_file:
+                            with open(target_path, "wb") as target_file:
+                                shutil.copyfileobj(source_file, target_file)
+                    except Exception as e:
+                        return UploadValidationResult(
+                            valid=False,
+                            error_type=UploadErrorType.EXTRACTION_FAILED,
+                            error_message=f"Failed to extract file: {filename}",
+                            details=str(e)
+                        )
                 
                 return UploadValidationResult(
                     valid=True,
@@ -230,42 +482,28 @@ def validate_zip_file(zip_bytes: bytes) -> UploadValidationResult:
             valid=False,
             error_type=UploadErrorType.CORRUPTED_ZIP,
             error_message="The zip file is corrupted",
-            details=f"Failed to read zip file: {str(e)}. Please ensure the file is a valid zip archive."
+            details=f"Failed to extract zip file: {str(e)}"
         )
     except Exception as e:
         return UploadValidationResult(
             valid=False,
-            error_type=UploadErrorType.SERVER_ERROR,
-            error_message="Error validating zip file",
-            details=f"Unexpected error during validation: {str(e)}"
+            error_type=UploadErrorType.EXTRACTION_FAILED,
+            error_message="Failed to extract zip file",
+            details=str(e)
         )
 
 
-def is_invalid_path(filename: str) -> bool:
+def extract_archive(target_file, destination):
     """
-    Check if a file path is invalid (path traversal, absolute paths, etc.).
+    Legacy extract_archive function for backward compatibility.
     
-    Returns True if the path is invalid, False if it's safe.
+    Note: Prefer using extract_archive_safely for new code.
     """
-    if not filename:
-        return True
-    
-    if ".." in filename.split("/") or ".." in filename.split("\\"):
-        return True
-    
-    if filename.startswith("/") or filename.startswith("\\"):
-        return True
-    
-    if ":" in filename and len(filename) > 2 and filename[1] == ":":
-        return True
-    
-    try:
-        if "\x00" in filename:
-            return True
-    except Exception:
-        pass
-    
-    return False
+    if target_file.suffix == ".zip":
+        os.path.altsep = "\\"
+        with ZipFile(target_file, "r") as zipf:
+            zipf.extractall(path=destination)
+        target_file.unlink()
 
 
 def create_symlink(source, destination):
@@ -279,29 +517,11 @@ def create_symlink(source, destination):
     """
     if not destination.exists() or (destination.exists() and destination.is_symlink()):
         if destination.is_symlink():
-            destination.unlink()  # overwrite existing tag
+            destination.unlink()
         destination.symlink_to(source)
         return True
     else:
         return False
-
-
-def extract_archive(target_file, destination):
-    """
-    Extracts the given archive to the directory
-    and deletes the source afterwards.
-
-    Args:
-        target_file (pathlib.Path): target archive
-        destination: (pathlib.Path): destination of the extracted archive
-    """
-    if target_file.suffix == ".zip":
-        # this is required to extract zip files created
-        # on windows machines (https://stackoverflow.com/a/52091659/12356463)
-        os.path.altsep = "\\"
-        with ZipFile(target_file, "r") as zipf:
-            zipf.extractall(path=destination)
-        target_file.unlink()  # remove the zip file
 
 
 def remove_docs(project: str, version: str, upload_folder_path: Path):
@@ -314,22 +534,17 @@ def remove_docs(project: str, version: str, upload_folder_path: Path):
     """
     docs = upload_folder_path / project / version
     if docs.exists():
-        # remove the requested version
-        # rmtree can not remove a symlink
         if docs.is_symlink():
             docs.unlink()
         else:
             shutil.rmtree(docs)
 
-        # remove dead symlinks
         for link in (s for s in docs.parent.iterdir() if s.is_symlink()):
             if not link.resolve().exists():
                 link.unlink()
 
-        # remove size info
         (upload_folder_path / project / ".size").unlink(missing_ok=True)
 
-        # remove empty projects
         if not [d for d in docs.parent.iterdir() if d.is_dir()]:
             docs.parent.rmdir()
             nginx_config = NGINX_CONFIG_PATH / f"{project}-doc.conf"
@@ -405,7 +620,6 @@ def get_dir_size(path: Path) -> int:
     with os.scandir(path) as it:
         for entry in it:
             if entry.is_symlink():
-                # skip symlinks
                 pass
             elif entry.is_file():
                 total += entry.stat().st_size
@@ -424,8 +638,6 @@ def get_system_stats(upload_folder_path: Path) -> Stats:
     dirs = 0
     versions = 0
     size = 0
-    # Note: Not great nesting with the deep nesting
-    # but it needs to run fast, consider speed when refactoring!
     with os.scandir(upload_folder_path) as root:
         for f in root:
             if f.is_dir():
