@@ -1,0 +1,11 @@
+.compare {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background-color: var(--primary-background);
+}
+
+.compareContent {
+  flex: 1;
+  padding-top: 20px;
+}
