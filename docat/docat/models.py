@@ -46,3 +46,19 @@ class ProjectDetail(BaseModel):
     name: str
     storage: str
     versions: list[ProjectVersion]
+
+
+class SearchResult(BaseModel):
+    project: str
+    version: str
+    file_path: str
+    file_name: str
+    score: float
+    snippet: str
+    hidden: bool
+
+
+class SearchResponse(BaseModel):
+    query: str
+    total: int
+    results: list[SearchResult]
