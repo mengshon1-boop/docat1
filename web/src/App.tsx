@@ -11,6 +11,7 @@ import Docs from './pages/Docs'
 import Help from './pages/Help'
 import Home from './pages/Home'
 import NotFound from './pages/NotFound'
+import Search from './pages/Search'
 import Upload from './pages/Upload'
 
 function App(): React.JSX.Element {
@@ -22,6 +23,10 @@ function App(): React.JSX.Element {
         {
           path: '',
           element: <Home />
+        },
+        {
+          path: 'search',
+          element: <Search />
         },
         {
           path: 'upload',
