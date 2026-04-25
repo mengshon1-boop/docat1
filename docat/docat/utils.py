@@ -104,15 +104,13 @@ def normalize_zip_path(filename: str) -> str:
     """
     Normalize zip entry paths, handling Windows backslashes and other variations.
     
-    Returns a normalized path using forward slashes, or None if the path is invalid.
+    Returns a normalized path using forward slashes.
+    Note: This does NOT strip leading slashes - use only for display/comparison after security checks.
     """
     if not filename:
         return ""
     
     normalized = filename.replace("\\", "/")
-    
-    while normalized.startswith("/"):
-        normalized = normalized[1:]
     
     while normalized.endswith("/"):
         normalized = normalized[:-1]
@@ -124,24 +122,50 @@ def is_invalid_path(filename: str) -> bool:
     """
     Check if a file path is invalid (path traversal, absolute paths, etc.).
     
+    IMPORTANT: This function checks the ORIGINAL path first, then the normalized path.
+    
+    Security checks (in order):
+    1. Empty path - invalid
+    2. Absolute paths (starts with / or \) - invalid
+    3. Windows drive paths (C:, D:, etc.) - invalid
+    4. Path traversal (.. as a segment) - check both / and \ separators
+    5. Null bytes - invalid
+    6. Empty segments (// or \\) - invalid
+    
     Returns True if the path is invalid, False if it's safe.
     """
     if not filename:
         return True
     
-    normalized = normalize_zip_path(filename)
+    if filename.startswith("/") or filename.startswith("\\"):
+        return True
     
+    if len(filename) >= 2 and filename[1] == ":" and (len(filename) == 2 or filename[2] in "/\\"):
+        return True
+    
+    if ":" in filename:
+        parts = filename.replace("\\", "/").split("/")
+        for part in parts:
+            if len(part) >= 2 and part[1] == ":":
+                return True
+    
+    for sep in ["/", "\\"]:
+        parts = filename.split(sep)
+        for part in parts:
+            if part == ".." or part == ".":
+                return True
+            if part == "":
+                return True
+    
+    normalized = normalize_zip_path(filename)
     parts = normalized.split("/")
     
     for part in parts:
         if part == ".." or part == "." or part == "":
             return True
-        
-        if ":" in part:
-            return True
     
     try:
-        if "\x00" in normalized:
+        if "\x00" in filename:
             return True
     except Exception:
         pass

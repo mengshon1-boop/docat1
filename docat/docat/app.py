@@ -12,6 +12,7 @@ import logging
 import os
 import secrets
 import shutil
+import tempfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -476,7 +477,9 @@ def upload(
             details=str(e)
         )
 
-    if file.filename.endswith('.zip'):
+    is_zip_file = file.filename.lower().endswith('.zip')
+    
+    if is_zip_file:
         validation_result = validate_zip_file(file_bytes)
         if not validation_result.valid:
             response.status_code = status.HTTP_400_BAD_REQUEST
@@ -487,13 +490,17 @@ def upload(
                 details=validation_result.details
             )
 
+    project_created = False
     temp_dir = None
+    backup_path = None
+    
     try:
         with tempfile.TemporaryDirectory(prefix="docat_upload_") as temp_dir:
             temp_path = Path(temp_dir)
             extraction_temp = temp_path / "extracted"
+            index_html_found = False
             
-            if file.filename.endswith('.zip'):
+            if is_zip_file:
                 extraction_result = extract_archive_safely(file_bytes, extraction_temp)
                 if not extraction_result.valid:
                     response.status_code = status.HTTP_400_BAD_REQUEST
@@ -505,77 +512,65 @@ def upload(
                     )
                 
                 index_html_found = (extraction_temp / "index.html").exists()
-                
-                if not original_version_exists:
-                    project_base_path.mkdir(parents=True, exist_ok=True)
-                
-                final_temp = temp_path / "final"
-                shutil.copytree(extraction_temp, final_temp)
-                
-                if original_version_exists:
-                    backup_path = temp_path / "backup"
-                    try:
-                        shutil.move(str(base_path), str(backup_path))
-                    except Exception as e:
-                        logger.error(f"Failed to backup existing version: {e}")
-                        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-                        return UploadResponse(
-                            success=False,
-                            error_type=UploadErrorType.SERVER_ERROR,
-                            message="Failed to update existing version",
-                            details=str(e)
-                        )
-                    
-                    try:
-                        shutil.move(str(final_temp), str(base_path))
-                    except Exception as e:
-                        logger.error(f"Failed to move new version into place: {e}")
-                        try:
-                            shutil.move(str(backup_path), str(base_path))
-                        except Exception as restore_error:
-                            logger.error(f"CRITICAL: Failed to restore backup: {restore_error}")
-                        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-                        return UploadResponse(
-                            success=False,
-                            error_type=UploadErrorType.SERVER_ERROR,
-                            message="Failed to complete upload",
-                            details=str(e)
-                        )
-                else:
-                    try:
-                        shutil.move(str(final_temp), str(base_path))
-                    except Exception as e:
-                        logger.error(f"Failed to move new version into place: {e}")
-                        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-                        return UploadResponse(
-                            success=False,
-                            error_type=UploadErrorType.SERVER_ERROR,
-                            message="Failed to complete upload",
-                            details=str(e)
-                        )
             else:
-                if not original_version_exists:
-                    project_base_path.mkdir(parents=True, exist_ok=True)
-                
-                if original_version_exists:
-                    try:
-                        remove_docs(project, version, DOCAT_UPLOAD_FOLDER)
-                    except Exception as e:
-                        logger.exception("Failed to remove existing version")
-                        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-                        return UploadResponse(
-                            success=False,
-                            error_type=UploadErrorType.SERVER_ERROR,
-                            message="Failed to update existing version",
-                            details=str(e)
-                        )
-                
-                base_path.mkdir(parents=True, exist_ok=True)
-                target_file = base_path / str(file.filename)
+                extraction_temp.mkdir(parents=True, exist_ok=True)
+                target_file = extraction_temp / str(file.filename)
                 with target_file.open("wb") as buffer:
                     buffer.write(file_bytes)
+                index_html_found = (extraction_temp / "index.html").exists()
+
+            if original_version_exists:
+                backup_path = temp_path / "backup"
+                try:
+                    shutil.move(str(base_path), str(backup_path))
+                except Exception as e:
+                    logger.error(f"Failed to backup existing version: {e}")
+                    response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+                    return UploadResponse(
+                        success=False,
+                        error_type=UploadErrorType.SERVER_ERROR,
+                        message="Failed to update existing version",
+                        details=str(e)
+                    )
                 
-                index_html_found = (base_path / "index.html").exists()
+                try:
+                    shutil.move(str(extraction_temp), str(base_path))
+                except Exception as e:
+                    logger.error(f"Failed to move new version into place: {e}")
+                    try:
+                        shutil.move(str(backup_path), str(base_path))
+                        logger.info(f"Successfully restored backup of version {version} for project {project}")
+                    except Exception as restore_error:
+                        logger.error(f"CRITICAL: Failed to restore backup: {restore_error}")
+                    response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+                    return UploadResponse(
+                        success=False,
+                        error_type=UploadErrorType.SERVER_ERROR,
+                        message="Failed to complete upload",
+                        details=str(e)
+                    )
+            else:
+                try:
+                    project_base_path.mkdir(parents=True, exist_ok=True)
+                    project_created = True
+                    shutil.move(str(extraction_temp), str(base_path))
+                except Exception as e:
+                    logger.error(f"Failed to move new version into place: {e}")
+                    try:
+                        if project_created and project_base_path.exists():
+                            if not any(project_base_path.iterdir()):
+                                project_base_path.rmdir()
+                                project_created = False
+                    except Exception as cleanup_error:
+                        logger.warning(f"Failed to clean up project directory: {cleanup_error}")
+                    
+                    response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+                    return UploadResponse(
+                        success=False,
+                        error_type=UploadErrorType.SERVER_ERROR,
+                        message="Failed to complete upload",
+                        details=str(e)
+                    )
 
     except Exception as e:
         logger.exception("Failed to complete upload")
