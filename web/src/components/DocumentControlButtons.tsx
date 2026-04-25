@@ -1,4 +1,4 @@
-import { Home, Share } from '@mui/icons-material'
+import { History, Home, Share } from '@mui/icons-material'
 import {
   Checkbox,
   FormControl,
@@ -10,7 +10,7 @@ import {
   Tooltip
 } from '@mui/material'
 import React, { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import type ProjectDetails from '../models/ProjectDetails'
 
 import styles from './../style/components/DocumentControlButtons.module.css'
@@ -23,6 +23,8 @@ interface Props {
 }
 
 export default function DocumentControlButtons(props: Props): React.JSX.Element {
+  const params = useParams()
+  const project = params.project ?? ''
   const buttonStyle = { width: '25px', height: '25px' }
 
   const [shareModalOpen, setShareModalOpen] = useState<boolean>(false)
@@ -71,6 +73,12 @@ export default function DocumentControlButtons(props: Props): React.JSX.Element 
             ))}
         </Select>
       </FormControl>
+
+      <Tooltip title="View Version History" placement="top" arrow>
+        <Link to={`/${project}/history`} className={styles['history-button']}>
+          <History sx={buttonStyle} />
+        </Link>
+      </Tooltip>
 
       <Tooltip title="Share Link" placement="top" arrow>
         <button

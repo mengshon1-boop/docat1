@@ -1,0 +1,141 @@
+.diffLine {
+  display: flex;
+  font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  min-height: 1.5em;
+}
+
+.lineNumberOld,
+.lineNumberNew {
+  width: 50px;
+  min-width: 50px;
+  text-align: right;
+  padding: 0 8px;
+  color: var(--primary-foreground);
+  opacity: 0.5;
+  user-select: none;
+  background-color: rgba(0, 0, 0, 0.05);
+}
+
+.lineNumberOld {
+  border-right: 1px solid rgba(0, 0, 0, 0.1);
+}
+
+.lineNumberNew {
+  border-right: 1px solid rgba(0, 0, 0, 0.1);
+}
+
+.lineContent {
+  flex: 1;
+  padding: 0 8px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.lineEqual {
+  background-color: transparent;
+}
+
+.lineInsert {
+  background-color: rgba(46, 160, 67, 0.15);
+}
+
+.lineInsert .lineNumberNew {
+  background-color: rgba(46, 160, 67, 0.2);
+}
+
+.lineDelete {
+  background-color: rgba(248, 81, 73, 0.15);
+}
+
+.lineDelete .lineNumberOld {
+  background-color: rgba(248, 81, 73, 0.2);
+}
+
+.textDiffContainer {
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.diffHeader {
+  padding: 8px 16px;
+  background-color: rgba(0, 0, 0, 0.03);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.1);
+}
+
+.diffSummary {
+  font-weight: 500;
+}
+
+.added {
+  color: rgb(46, 160, 67);
+  margin-right: 16px;
+}
+
+.removed {
+  color: rgb(248, 81, 73);
+}
+
+.diffContent {
+  max-height: 500px;
+  overflow-y: auto;
+}
+
+.binaryDiffContainer {
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.binaryDiffHeader {
+  padding: 8px 16px;
+  background-color: rgba(0, 0, 0, 0.03);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.1);
+  font-weight: 500;
+}
+
+.binaryDiffContent {
+  padding: 16px;
+}
+
+.binaryDiffRow {
+  display: flex;
+  margin-bottom: 8px;
+}
+
+.binaryDiffRow:last-child {
+  margin-bottom: 0;
+}
+
+.binaryDiffLabel {
+  min-width: 120px;
+  color: var(--primary-foreground);
+  opacity: 0.7;
+}
+
+.binaryDiffValue {
+  flex: 1;
+  color: var(--primary-foreground);
+}
+
+.sizeIncrease {
+  color: rgb(248, 81, 73);
+}
+
+.sizeDecrease {
+  color: rgb(46, 160, 67);
+}
+
+.sizeUnchanged {
+  color: var(--primary-foreground);
+  opacity: 0.7;
+}
+
+.noDiff {
+  padding: 32px;
+  text-align: center;
+  color: var(--primary-foreground);
+  opacity: 0.5;
+}
