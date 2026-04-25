@@ -37,7 +37,7 @@ async function search(
 }
 
 function getSearchResultUrl(result: { project: string; version: string; file_path: string }): string {
-  return `/doc/${result.project}/${result.version}/${result.file_path}`
+  return `/${result.project}/${result.version}/${result.file_path}`
 }
 
 const exp = {

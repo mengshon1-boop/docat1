@@ -8,6 +8,8 @@ Full-text search indexer for docat documentation.
 import html
 import os
 import re
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,30 @@ from tinydb import Query, TinyDB
 from tinydb.table import Document
 
 INDEX_DB_PATH = "index.json"
+
+
+class MatchField(Enum):
+    CONTENT = "content"
+    FILE_NAME = "file_name"
+    FILE_PATH = "file_path"
+    PROJECT = "project"
+    VERSION = "version"
+
+
+@dataclass
+class MatchInfo:
+    field: MatchField
+    matched_text: str
+    score: float
+
+
+WEIGHTS = {
+    MatchField.FILE_NAME: 5.0,
+    MatchField.PROJECT: 4.0,
+    MatchField.VERSION: 3.0,
+    MatchField.FILE_PATH: 2.0,
+    MatchField.CONTENT: 1.0,
+}
 
 
 def extract_text_from_html(html_content: str) -> str:
@@ -95,8 +121,37 @@ def tokenize(text: str) -> list[str]:
     Returns:
         List of tokens (lowercase words)
     """
-    tokens = re.findall(r"\b[a-zA-Z0-9_]{2,}\b", text.lower())
-    return tokens
+    tokens = []
+    text_lower = text.lower()
+
+    semantic_versions = re.findall(
+        r"\b\d+\.\d+(?:\.\d+)?(?:[._-][a-zA-Z0-9]+)?\b",
+        text_lower,
+    )
+    tokens.extend(semantic_versions)
+
+    hyphenated = re.findall(
+        r"\b[a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+)+\b",
+        text_lower,
+    )
+    tokens.extend(hyphenated)
+
+    underscored = re.findall(
+        r"\b[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+\b",
+        text_lower,
+    )
+    tokens.extend(underscored)
+
+    dotted = re.findall(
+        r"\b[a-zA-Z][a-zA-Z0-9]*(?:\.[a-zA-Z0-9]+)+\b",
+        text_lower,
+    )
+    tokens.extend(dotted)
+
+    simple_tokens = re.findall(r"\b[a-zA-Z0-9_]{2,}\b", text_lower)
+    tokens.extend(simple_tokens)
+
+    return list(set(tokens))
 
 
 def get_index_db(db_path: Path) -> TinyDB:
@@ -181,17 +236,27 @@ def index_version(
                     text = extract_text(file_path)
 
                     if text:
-                        tokens = tokenize(text)
+                        content_tokens = tokenize(text)
                         relative_path = str(file_path.relative_to(version_path))
+                        file_name = file_path.name
+
+                        project_tokens = tokenize(project)
+                        version_tokens = tokenize(version)
+                        file_name_tokens = tokenize(file_name)
+                        file_path_tokens = tokenize(relative_path)
+
+                        all_tokens = list(
+                            set(content_tokens + project_tokens + version_tokens + file_name_tokens + file_path_tokens)
+                        )
 
                         doc = Document(
                             {
                                 "project": project,
                                 "version": version,
                                 "file_path": relative_path,
-                                "file_name": file_path.name,
+                                "file_name": file_name,
                                 "content": text,
-                                "tokens": tokens,
+                                "tokens": all_tokens,
                                 "hidden": is_hidden,
                             },
                             doc_id=None,
@@ -247,6 +312,116 @@ def update_version_hidden_status(
     return len(updated)
 
 
+def find_token_positions(text: str, query_tokens: list[str]) -> list[tuple[int, int, str]]:
+    """
+    Find all positions of query tokens in text.
+
+    Args:
+        text: Text to search in
+        query_tokens: Tokens to find
+
+    Returns:
+        List of (start, end, matched_token) tuples
+    """
+    positions: list[tuple[int, int, str]] = []
+    text_lower = text.lower()
+
+    for token in query_tokens:
+        token_lower = token.lower()
+        pos = 0
+        while True:
+            pos = text_lower.find(token_lower, pos)
+            if pos == -1:
+                break
+            positions.append((pos, pos + len(token), token))
+            pos += 1
+
+    return positions
+
+
+def generate_snippet_from_field(
+    field_value: str,
+    query_tokens: list[str],
+    field_name: str,
+    context_chars: int = 60,
+) -> str:
+    """
+    Generate a snippet from a specific field.
+
+    Args:
+        field_value: Value of the field
+        query_tokens: Search query tokens
+        field_name: Name of the field for prefix
+        context_chars: Number of context characters
+
+    Returns:
+        Formatted snippet with field indicator
+    """
+    if not field_value:
+        return ""
+
+    positions = find_token_positions(field_value, query_tokens)
+
+    if not positions:
+        return f"[{field_name}]: {field_value}"
+
+    positions.sort(key=lambda x: x[0])
+
+    best_start = max(0, positions[0][0] - context_chars)
+    best_end = min(len(field_value), positions[-1][1] + context_chars)
+
+    snippet = field_value[best_start:best_end]
+
+    if best_start > 0:
+        snippet = "..." + snippet
+    if best_end < len(field_value):
+        snippet = snippet + "..."
+
+    return f"[{field_name}]: {snippet}"
+
+
+def find_best_matching_field(
+    doc: dict[str, Any],
+    query_tokens: list[str],
+) -> tuple[MatchInfo | None, float]:
+    """
+    Find which field has the best match for the query tokens.
+
+    Args:
+        doc: Document from index
+        query_tokens: Search query tokens
+
+    Returns:
+        Tuple of (MatchInfo or None, total_score)
+    """
+    best_match: MatchInfo | None = None
+    total_score = 0.0
+
+    fields_to_check = [
+        (MatchField.FILE_NAME, doc.get("file_name", "")),
+        (MatchField.PROJECT, doc.get("project", "")),
+        (MatchField.VERSION, doc.get("version", "")),
+        (MatchField.FILE_PATH, doc.get("file_path", "")),
+        (MatchField.CONTENT, doc.get("content", "")),
+    ]
+
+    for field, value in fields_to_check:
+        if not value:
+            continue
+
+        value_lower = value.lower()
+        matched_count = sum(1 for t in query_tokens if t.lower() in value_lower)
+
+        if matched_count > 0:
+            score = matched_count * WEIGHTS[field]
+            total_score += score
+
+            if best_match is None or score > best_match.score:
+                best_match = MatchInfo(field=field, matched_text=value, score=score)
+
+    return best_match, total_score
+
+
 def find_matching_snippet(content: str, query_tokens: list[str], context_chars: int = 80) -> str:
     """
     Find a snippet of content that contains the query terms.
@@ -257,7 +432,7 @@ def find_matching_snippet(content: str, query_tokens: list[str], context_chars: 
         context_chars: Number of characters to include around matches
 
     Returns:
-        A snippet with matching terms highlighted (using [[]] brackets)
+        A snippet with context around the match
     """
     if not content or not query_tokens:
         return ""
@@ -305,6 +480,61 @@ def find_matching_snippet(content: str, query_tokens: list[str], context_chars: 
     return content[: context_chars * 2] + "..."
 
 
+def generate_result_snippet(
+    doc: dict[str, Any],
+    query_tokens: list[str],
+    best_match: MatchInfo | None,
+) -> str:
+    """
+    Generate the appropriate snippet for search results.
+
+    Args:
+        doc: Document from index
+        query_tokens: Search query tokens
+        best_match: Information about the best matching field
+
+    Returns:
+        Formatted snippet string
+    """
+    if best_match is None:
+        content = doc.get("content", "")
+        if content:
+            return find_matching_snippet(content, query_tokens)
+        return ""
+
+    if best_match.field == MatchField.CONTENT:
+        content = doc.get("content", "")
+        return find_matching_snippet(content, query_tokens)
+
+    field_display_names = {
+        MatchField.FILE_NAME: "文件名",
+        MatchField.PROJECT: "项目",
+        MatchField.VERSION: "版本",
+        MatchField.FILE_PATH: "路径",
+    }
+
+    field_name = field_display_names.get(best_match.field, best_match.field.value)
+    return generate_snippet_from_field(best_match.matched_text, query_tokens, field_name)
+
+
+def tokens_match_query(doc_tokens: list[str], query_tokens: list[str]) -> bool:
+    """
+    Check if document tokens match query tokens with partial matching support.
+
+    Args:
+        doc_tokens: Tokens from the document
+        query_tokens: Tokens from the search query
+
+    Returns:
+        True if there's a match
+    """
+    for qt in query_tokens:
+        for dt in doc_tokens:
+            if qt in dt or dt in qt:
+                return True
+    return False
+
+
 def search(
     index_db: TinyDB,
     query: str,
@@ -331,36 +561,56 @@ def search(
     if not query_tokens:
         return []
 
-    results: list[dict[str, Any]] = []
-
     DocIndex = Query()
 
-    search_filter = DocIndex.tokens.any(query_tokens)
+    filter_expr = DocIndex.doc_id.exists()
 
     if project:
-        search_filter = search_filter & (DocIndex.project == project)
+        filter_expr = filter_expr & (DocIndex.project == project)
 
     if version:
-        search_filter = search_filter & (DocIndex.version == version)
+        filter_expr = filter_expr & (DocIndex.version == version)
 
     if not include_hidden:
-        search_filter = search_filter & (DocIndex.hidden == False)  # noqa: E712
+        filter_expr = filter_expr & (DocIndex.hidden == False)  # noqa: E712
 
-    docs = index_db.search(search_filter)
+    docs = index_db.search(filter_expr)
+
+    results: list[dict[str, Any]] = []
+
+    query_lower = query.lower()
 
     for doc in docs:
         doc_tokens = doc.get("tokens", [])
 
-        matched_tokens = [t for t in query_tokens if t in doc_tokens]
-        score = len(matched_tokens)
+        token_match = tokens_match_query(doc_tokens, query_tokens)
 
-        file_name_score = sum(1 for t in query_tokens if t in doc["file_name"].lower())
-        score += file_name_score * 2
+        if not token_match:
+            project_name = doc.get("project", "").lower()
+            version_name = doc.get("version", "").lower()
+            file_name = doc.get("file_name", "").lower()
+            file_path = doc.get("file_path", "").lower()
 
-        project_score = sum(1 for t in query_tokens if t in doc["project"].lower())
-        score += project_score * 1.5
+            metadata_match = False
+            for qt in query_tokens:
+                if (
+                    qt in project_name
+                    or qt in version_name
+                    or qt in file_name
+                    or qt in file_path
+                ):
+                    metadata_match = True
+                    break
 
-        snippet = find_matching_snippet(doc.get("content", ""), query_tokens)
+            if not metadata_match:
+                continue
+
+        best_match, total_score = find_best_matching_field(doc, query_tokens)
+
+        if total_score == 0:
+            continue
+
+        snippet = generate_result_snippet(doc, query_tokens, best_match)
 
         results.append(
             {
@@ -368,7 +618,7 @@ def search(
                 "version": doc["version"],
                 "file_path": doc["file_path"],
                 "file_name": doc["file_name"],
-                "score": score,
+                "score": total_score,
                 "snippet": snippet,
                 "hidden": doc.get("hidden", False),
             }
@@ -425,8 +675,22 @@ def rename_project_in_index(index_db: TinyDB, old_project_name: str, new_project
         Number of documents updated
     """
     DocIndex = Query()
-    updated = index_db.update(
-        {"project": new_project_name},
-        DocIndex.project == old_project_name,
-    )
-    return len(updated)
+    docs = index_db.search(DocIndex.project == old_project_name)
+
+    if not docs:
+        return 0
+
+    for doc in docs:
+        project_tokens = tokenize(new_project_name)
+        existing_tokens = doc.get("tokens", [])
+
+        old_project_tokens = tokenize(old_project_name)
+        new_tokens = [t for t in existing_tokens if t not in old_project_tokens]
+        new_tokens = list(set(new_tokens + project_tokens))
+
+        index_db.update(
+            {"project": new_project_name, "tokens": new_tokens},
+            doc_ids=[doc.doc_id],
+        )
+
+    return len(docs)

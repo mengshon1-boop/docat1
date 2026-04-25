@@ -319,6 +319,44 @@ def test_tokenize():
     assert "test_123" in tokens
 
 
+def test_tokenize_semantic_versions():
+    """
+    Test tokenization supports semantic version numbers.
+    """
+    text = "Version 2.5.0 and 1.0.0 are available. Check 2.5-beta release."
+
+    tokens = tokenize(text)
+
+    assert "2.5.0" in tokens
+    assert "1.0.0" in tokens
+    assert "2.5" in tokens
+    assert "2.5-beta" in tokens or any("2.5" in t for t in tokens)
+
+
+def test_tokenize_hyphenated_words():
+    """
+    Test tokenization supports hyphenated words.
+    """
+    text = "The quick-start guide and user-manual are available."
+
+    tokens = tokenize(text)
+
+    assert "quick-start" in tokens
+    assert "user-manual" in tokens
+
+
+def test_tokenize_dotted_words():
+    """
+    Test tokenization supports dotted names like file names.
+    """
+    text = "Check index.html and config.json files."
+
+    tokens = tokenize(text)
+
+    assert "index.html" in tokens
+    assert "config.json" in tokens
+
+
 def test_find_matching_snippet():
     """
     Test snippet extraction with matching terms.
@@ -330,3 +368,232 @@ def test_find_matching_snippet():
 
     assert "target" in snippet.lower()
     assert "word" in snippet.lower()
+
+
+@patch("docat.utils.get_version_timestamp", return_value=datetime(2000, 1, 1, 1, 1, 0))
+def test_search_by_file_name(_, client_with_claimed_project):
+    """
+    Test that searching by file name works.
+    """
+    html_content = create_test_html(
+        "Some content about installation.",
+        "Installation Guide",
+    )
+
+    upload_response = client_with_claimed_project.post(
+        "/api/file-search-project/1.0.0",
+        files={"file": ("installation-guide.html", io.BytesIO(html_content), "text/html")},
+    )
+    assert upload_response.status_code == 201
+
+    search_response = client_with_claimed_project.get("/api/search?q=installation")
+    assert search_response.status_code == 200
+
+    search_data = search_response.json()
+    assert search_data["total"] >= 1
+
+    result = search_data["results"][0]
+    assert result["file_name"] == "installation-guide.html"
+    assert "installation" in result["snippet"].lower()
+
+
+@patch("docat.utils.get_version_timestamp", return_value=datetime(2000, 1, 1, 1, 1, 0))
+def test_search_by_project_name(_, client_with_claimed_project):
+    """
+    Test that searching by project name works.
+    """
+    html_content = create_test_html(
+        "Random content that doesn't contain the project name.",
+        "Random Page",
+    )
+
+    upload_response = client_with_claimed_project.post(
+        "/api/python-framework/1.0.0",
+        files={"file": ("index.html", io.BytesIO(html_content), "text/html")},
+    )
+    assert upload_response.status_code == 201
+
+    search_response = client_with_claimed_project.get("/api/search?q=python")
+    assert search_response.status_code == 200
+
+    search_data = search_response.json()
+    assert search_data["total"] >= 1
+
+    result = search_data["results"][0]
+    assert result["project"] == "python-framework"
+
+
+@patch("docat.utils.get_version_timestamp", return_value=datetime(2000, 1, 1, 1, 1, 0))
+def test_search_by_version_name(_, client_with_claimed_project):
+    """
+    Test that searching by version name works.
+    """
+    html_content = create_test_html(
+        "Content without version reference.",
+        "Test Page",
+    )
+
+    upload_response = client_with_claimed_project.post(
+        "/api/version-search-test/2.5.0",
+        files={"file": ("index.html", io.BytesIO(html_content), "text/html")},
+    )
+    assert upload_response.status_code == 201
+
+    search_response = client_with_claimed_project.get("/api/search?q=2.5")
+    assert search_response.status_code == 200
+
+    search_data = search_response.json()
+    assert search_data["total"] >= 1
+
+    result = search_data["results"][0]
+    assert result["version"] == "2.5.0"
+
+
+@patch("docat.utils.get_version_timestamp", return_value=datetime(2000, 1, 1, 1, 1, 0))
+def test_search_by_file_path(_, client_with_claimed_project):
+    """
+    Test that searching by file path works.
+    """
+    import zipfile
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w") as zf:
+        html_index = create_test_html("Index content", "Index")
+        html_api = create_test_html("API documentation", "API")
+
+        zf.writestr("index.html", html_index)
+        zf.writestr("docs/api-guide.html", html_api)
+
+    zip_buffer.seek(0)
+
+    upload_response = client_with_claimed_project.post(
+        "/api/path-search-test/1.0.0",
+        files={"file": ("docs.zip", zip_buffer, "application/zip")},
+    )
+    assert upload_response.status_code == 201
+
+    search_response = client_with_claimed_project.get("/api/search?q=api")
+    assert search_response.status_code == 200
+
+    search_data = search_response.json()
+    assert search_data["total"] >= 1
+
+    found_api_file = any(
+        "api" in r["file_path"].lower() or "api" in r["snippet"].lower() for r in search_data["results"]
+    )
+    assert found_api_file
+
+
+@patch("docat.utils.get_version_timestamp", return_value=datetime(2000, 1, 1, 1, 1, 0))
+def test_overwrite_upload_updates_index(_, client_with_claimed_project):
+    """
+    Test that overwriting upload removes old index and adds new content.
+    """
+    old_html = create_test_html(
+        "This is the OLD content about legacy topics.",
+        "Old Content",
+    )
+    new_html = create_test_html(
+        "This is the NEW content about modern features.",
+        "New Content",
+    )
+
+    first_upload = client_with_claimed_project.post(
+        "/api/overwrite-test/1.0.0",
+        files={"file": ("index.html", io.BytesIO(old_html), "text/html")},
+    )
+    assert first_upload.status_code == 201
+
+    search_old = client_with_claimed_project.get("/api/search?q=legacy")
+    assert search_old.json()["total"] >= 1
+
+    search_new_before = client_with_claimed_project.get("/api/search?q=modern")
+    assert search_new_before.json()["total"] == 0
+
+    second_upload = client_with_claimed_project.post(
+        "/api/overwrite-test/1.0.0",
+        files={"file": ("index.html", io.BytesIO(new_html), "text/html")},
+        headers={"Docat-Api-Key": "1234"},
+    )
+    assert second_upload.status_code == 201
+
+    search_old_after = client_with_claimed_project.get("/api/search?q=legacy")
+    assert search_old_after.json()["total"] == 0
+
+    search_new_after = client_with_claimed_project.get("/api/search?q=modern")
+    assert search_new_after.json()["total"] >= 1
+
+
+@patch("docat.utils.get_version_timestamp", return_value=datetime(2000, 1, 1, 1, 1, 0))
+def test_search_result_ordering_by_field_weight(_, client_with_claimed_project):
+    """
+    Test that file name matches rank higher than content matches.
+    """
+    html1 = create_test_html(
+        "This document contains the word quickstart in its content.",
+        "Doc 1",
+    )
+    html2 = create_test_html(
+        "Some random content about other things.",
+        "Doc 2",
+    )
+
+    client_with_claimed_project.post(
+        "/api/rank-test/1.0.0",
+        files={"file": ("other.html", io.BytesIO(html1), "text/html")},
+    )
+    client_with_claimed_project.post(
+        "/api/rank-test/1.0.0",
+        files={"file": ("quickstart.html", io.BytesIO(html2), "text/html")},
+        headers={"Docat-Api-Key": "1234"},
+    )
+
+    search_response = client_with_claimed_project.get("/api/search?q=quickstart")
+    assert search_response.status_code == 200
+
+    search_data = search_response.json()
+    assert search_data["total"] >= 2
+
+    first_result = search_data["results"][0]
+    second_result = search_data["results"][1]
+
+    assert first_result["file_name"] == "quickstart.html"
+    assert first_result["score"] >= second_result["score"]
+
+
+@patch("docat.utils.get_version_timestamp", return_value=datetime(2000, 1, 1, 1, 1, 0))
+def test_show_version_restores_in_search_results(_, client_with_claimed_project):
+    """
+    Test that showing a version (after hiding) restores it in search results.
+    """
+    html_content = create_test_html(
+        "Content that will be hidden then shown.",
+        "Test",
+    )
+
+    upload_response = client_with_claimed_project.post(
+        "/api/hide-show-test/1.0.0",
+        files={"file": ("index.html", io.BytesIO(html_content), "text/html")},
+    )
+    assert upload_response.status_code == 201
+
+    search_before_hide = client_with_claimed_project.get("/api/search?q=hidden")
+    assert search_before_hide.json()["total"] >= 1
+
+    hide_response = client_with_claimed_project.post(
+        "/api/hide-show-test/1.0.0/hide",
+        headers={"Docat-Api-Key": "1234"},
+    )
+    assert hide_response.status_code == 200
+
+    search_after_hide = client_with_claimed_project.get("/api/search?q=hidden")
+    assert search_after_hide.json()["total"] == 0
+
+    show_response = client_with_claimed_project.post(
+        "/api/hide-show-test/1.0.0/show",
+        headers={"Docat-Api-Key": "1234"},
+    )
+    assert show_response.status_code == 200
+
+    search_after_show = client_with_claimed_project.get("/api/search?q=hidden")
+    assert search_after_show.json()["total"] >= 1
