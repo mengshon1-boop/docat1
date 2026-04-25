@@ -1,0 +1,11 @@
+.history {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background-color: var(--primary-background);
+}
+
+.historyContent {
+  flex: 1;
+  padding-top: 20px;
+}

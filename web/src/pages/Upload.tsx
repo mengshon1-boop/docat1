@@ -102,18 +102,30 @@ export default function Upload(): JSX.Element {
       const formData = new FormData()
       formData.append('file', file)
 
-      const { success, message } = await ProjectRepository.upload(
+      const result = await ProjectRepository.upload(
         project,
         version,
         formData
       )
 
-      if (!success) {
-        console.error(message)
+      if (!result.success) {
+        console.error('Upload failed:', result)
+        
+        let messageType: 'error' | 'warning' = 'error'
+        let displayMessage = result.message
+
+        if (result.isWarning) {
+          messageType = 'warning'
+        }
+
+        if (result.details && !result.message.includes(result.details)) {
+          displayMessage = `${result.message}\n\nTechnical details: ${result.details}`
+        }
+
         showMessage({
-          type: 'error',
-          content: message,
-          showMs: 6000
+          type: messageType,
+          content: displayMessage,
+          showMs: 8000
         })
         setIsUploading(false)
         return
@@ -125,9 +137,14 @@ export default function Upload(): JSX.Element {
       setFile(undefined)
       setValidation({})
 
+      let successMessageType: 'success' | 'warning' = 'success'
+      if (result.isWarning) {
+        successMessageType = 'warning'
+      }
+
       showMessage({
-        type: 'success',
-        content: message,
+        type: successMessageType,
+        content: result.message,
         showMs: 6000
       })
 
