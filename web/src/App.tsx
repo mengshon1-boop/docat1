@@ -6,9 +6,11 @@ import { ProjectDataProvider } from './data-providers/ProjectDataProvider'
 import { SearchProvider } from './data-providers/SearchProvider'
 import { StatsDataProvider } from './data-providers/StatsDataProvider'
 import Claim from './pages/Claim'
+import Compare from './pages/Compare'
 import Delete from './pages/Delete'
 import Docs from './pages/Docs'
 import Help from './pages/Help'
+import History from './pages/History'
 import Home from './pages/Home'
 import NotFound from './pages/NotFound'
 import Upload from './pages/Upload'
@@ -45,6 +47,14 @@ function App(): React.JSX.Element {
             {
               path: '',
               element: <Docs />
+            },
+            {
+              path: 'history',
+              element: <History />
+            },
+            {
+              path: 'compare/:versionOld/:versionNew',
+              element: <Compare />
             },
             {
               path: ':version',

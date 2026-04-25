@@ -1,5 +1,8 @@
+import gc
 import tempfile
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +17,9 @@ def setup_docat_paths():
     """
     Set up the temporary paths for the docat app.
     """
+    original_storage = docat.DOCAT_STORAGE_PATH
+    original_db_path = docat.DOCAT_DB_PATH
+    original_upload_folder = docat.DOCAT_UPLOAD_FOLDER
 
     temp_dir = tempfile.TemporaryDirectory()
     docat.DOCAT_STORAGE_PATH = Path(temp_dir.name)
@@ -22,7 +28,22 @@ def setup_docat_paths():
 
     yield
 
-    temp_dir.cleanup()
+    if hasattr(docat, 'db') and docat.db is not None:
+        del docat.db
+
+    gc.collect()
+
+    for _ in range(3):
+        try:
+            temp_dir.cleanup()
+            break
+        except (PermissionError, OSError):
+            gc.collect()
+            time.sleep(0.1)
+
+    docat.DOCAT_STORAGE_PATH = original_storage
+    docat.DOCAT_DB_PATH = original_db_path
+    docat.DOCAT_UPLOAD_FOLDER = original_upload_folder
 
 
 @pytest.fixture
@@ -31,7 +52,9 @@ def client():
 
     yield TestClient(docat.app)
 
-    docat.app.db = None
+    if hasattr(docat, 'db'):
+        del docat.db
+    gc.collect()
 
 
 @pytest.fixture
