@@ -18,6 +18,7 @@ def setup_docat_paths():
     temp_dir = tempfile.TemporaryDirectory()
     docat.DOCAT_STORAGE_PATH = Path(temp_dir.name)
     docat.DOCAT_DB_PATH = Path(temp_dir.name) / "db.json"
+    docat.DOCAT_INDEX_DB_PATH = Path(temp_dir.name) / "index.json"
     docat.DOCAT_UPLOAD_FOLDER = Path(temp_dir.name) / "doc"
 
     yield

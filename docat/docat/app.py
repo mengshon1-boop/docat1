@@ -21,7 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.responses import JSONResponse
 from tinydb import Query, TinyDB
 
-from docat.models import ApiResponse, ClaimResponse, ProjectDetail, Projects, Stats, TokenStatus
+from docat.indexer import INDEX_DB_PATH, index_version, remove_version_from_index, rename_project_in_index, search, update_version_hidden_status
+from docat.models import ApiResponse, ClaimResponse, ProjectDetail, Projects, SearchResponse, Stats, TokenStatus
 from docat.utils import (
     DB_PATH,
     UPLOAD_FOLDER,
@@ -38,6 +39,7 @@ from docat.utils import (
 
 DOCAT_STORAGE_PATH = Path(os.getenv("DOCAT_STORAGE_PATH", Path("/var/docat")))
 DOCAT_DB_PATH = DOCAT_STORAGE_PATH / DB_PATH
+DOCAT_INDEX_DB_PATH = DOCAT_STORAGE_PATH / INDEX_DB_PATH
 DOCAT_UPLOAD_FOLDER = DOCAT_STORAGE_PATH / UPLOAD_FOLDER
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,11 @@ async def lifespan(_: FastAPI):
 def get_db() -> TinyDB:
     """Return the cached TinyDB instance."""
     return TinyDB(DOCAT_DB_PATH)
+
+
+def get_index_db() -> TinyDB:
+    """Return the TinyDB instance for the search index."""
+    return TinyDB(DOCAT_INDEX_DB_PATH)
 
 
 #: Holds the FastAPI application
@@ -94,6 +101,45 @@ def get_project(project, include_hidden: bool = False):
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"message": f"Project {project} does not exist"})
 
     return details
+
+
+@router.get(
+    "/api/search",
+    response_model=SearchResponse,
+    status_code=status.HTTP_200_OK,
+)
+def search_docs(
+    q: str,
+    project: str | None = None,
+    version: str | None = None,
+    include_hidden: bool = False,
+    index_db: TinyDB = Depends(get_index_db),
+):
+    """
+    Search documentation by keywords.
+
+    Args:
+        q: Search query string
+        project: Optional filter by project name
+        version: Optional filter by version name
+        include_hidden: Whether to include hidden versions in results
+
+    Returns:
+        SearchResponse with matching results
+    """
+    results = search(
+        index_db,
+        q,
+        project=project,
+        version=version,
+        include_hidden=include_hidden,
+    )
+
+    return SearchResponse(
+        query=q,
+        total=len(results),
+        results=results,
+    )
 
 
 @router.post("/api/{project}/icon", response_model=ApiResponse, status_code=status.HTTP_200_OK)
@@ -147,6 +193,7 @@ def hide_version(
     response: Response,
     docat_api_key: str | None = Header(None),
     db: TinyDB = Depends(get_db),
+    index_db: TinyDB = Depends(get_index_db),
 ):
     project_base_path = DOCAT_UPLOAD_FOLDER / project
     version_path = project_base_path / version
@@ -169,8 +216,16 @@ def hide_version(
         response.status_code = status.HTTP_401_UNAUTHORIZED
         return ApiResponse(message=token_status.reason)
 
+    if version_path.is_symlink():
+        target = version_path.resolve()
+        actual_version = target.name
+    else:
+        actual_version = version
+
     with open(hidden_file, "w") as f:
         f.close()
+
+    update_version_hidden_status(index_db, project, actual_version, True)
 
     return ApiResponse(message=f"Version {version} is now hidden")
 
@@ -182,6 +237,7 @@ def show_version(
     response: Response,
     docat_api_key: str | None = Header(None),
     db: TinyDB = Depends(get_db),
+    index_db: TinyDB = Depends(get_index_db),
 ):
     project_base_path = DOCAT_UPLOAD_FOLDER / project
     version_path = project_base_path / version
@@ -204,7 +260,15 @@ def show_version(
         response.status_code = status.HTTP_401_UNAUTHORIZED
         return ApiResponse(message=token_status.reason)
 
+    if version_path.is_symlink():
+        target = version_path.resolve()
+        actual_version = target.name
+    else:
+        actual_version = version
+
     os.remove(hidden_file)
+
+    update_version_hidden_status(index_db, project, actual_version, False)
 
     return ApiResponse(message=f"Version {version} is now shown")
 
@@ -217,6 +281,7 @@ def upload(
     file: UploadFile = File(...),
     docat_api_key: str | None = Header(None),
     db: TinyDB = Depends(get_db),
+    index_db: TinyDB = Depends(get_index_db),
 ):
     if is_forbidden_project_name(project):
         response.status_code = status.HTTP_400_BAD_REQUEST
@@ -242,6 +307,7 @@ def upload(
             return ApiResponse(message=token_status.reason)
 
         remove_docs(project, version, DOCAT_UPLOAD_FOLDER)
+        remove_version_from_index(index_db, project, version)
 
     # ensure directory for the uploaded doc exists
     base_path.mkdir(parents=True, exist_ok=True)
@@ -257,6 +323,8 @@ def upload(
         logger.exception("Failed to unzip {target_file=}")
         response.status_code = status.HTTP_400_BAD_REQUEST
         return ApiResponse(message="Cannot extract zip file.")
+
+    index_version(index_db, DOCAT_UPLOAD_FOLDER, project, version, force_reindex=True)
 
     # force cache revalidation
     get_system_stats.cache_clear()
@@ -312,6 +380,7 @@ def rename(
     response: Response,
     docat_api_key: str = Header(None),
     db: TinyDB = Depends(get_db),
+    index_db: TinyDB = Depends(get_index_db),
 ):
     if is_forbidden_project_name(new_project_name):
         response.status_code = status.HTTP_400_BAD_REQUEST
@@ -340,6 +409,8 @@ def rename(
 
     os.rename(project_base_path, new_project_base_path)
 
+    rename_project_in_index(index_db, project, new_project_name)
+
     response.status_code = status.HTTP_200_OK
     return ApiResponse(message=f"Successfully renamed project {project} to {new_project_name}")
 
@@ -351,6 +422,7 @@ def delete(
     response: Response,
     docat_api_key: str = Header(None),
     db: TinyDB = Depends(get_db),
+    index_db: TinyDB = Depends(get_index_db),
 ):
     token_status = check_token_for_project(db, docat_api_key, project)
     if not token_status.valid:
@@ -361,6 +433,8 @@ def delete(
     if message:
         response.status_code = status.HTTP_404_NOT_FOUND
         return ApiResponse(message=message)
+
+    remove_version_from_index(index_db, project, version)
 
     # force cache revalidation
     get_system_stats.cache_clear()
