@@ -561,26 +561,20 @@ def search(
     if not query_tokens:
         return []
 
-    DocIndex = Query()
-
-    filter_expr = DocIndex.doc_id.exists()
-
-    if project:
-        filter_expr = filter_expr & (DocIndex.project == project)
-
-    if version:
-        filter_expr = filter_expr & (DocIndex.version == version)
-
-    if not include_hidden:
-        filter_expr = filter_expr & (DocIndex.hidden == False)  # noqa: E712
-
-    docs = index_db.search(filter_expr)
+    all_docs = index_db.all()
 
     results: list[dict[str, Any]] = []
 
-    query_lower = query.lower()
+    for doc in all_docs:
+        if project and doc.get("project") != project:
+            continue
 
-    for doc in docs:
+        if version and doc.get("version") != version:
+            continue
+
+        if not include_hidden and doc.get("hidden", False):
+            continue
+
         doc_tokens = doc.get("tokens", [])
 
         token_match = tokens_match_query(doc_tokens, query_tokens)
