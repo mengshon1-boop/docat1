@@ -1,7 +1,14 @@
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 
 from pydantic import BaseModel
+
+
+class Role(str, Enum):
+    ADMIN = "admin"
+    EDITOR = "editor"
+    VISITOR = "visitor"
 
 
 @dataclass(frozen=True)
@@ -16,6 +23,63 @@ class ApiResponse(BaseModel):
 
 class ClaimResponse(ApiResponse):
     token: str
+
+
+class User(BaseModel):
+    username: str
+    role: Role = Role.VISITOR
+    created_at: datetime | None = None
+
+
+class UserCreate(BaseModel):
+    username: str
+    password: str
+    role: Role = Role.VISITOR
+
+
+class UserLogin(BaseModel):
+    username: str
+    password: str
+
+
+class UserResponse(ApiResponse):
+    user: User | None = None
+    token: str | None = None
+
+
+class Share(BaseModel):
+    project: str
+    version: str | None = None
+    token: str
+    created_by: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    is_active: bool = True
+
+
+class ShareCreate(BaseModel):
+    project: str
+    version: str | None = None
+    expires_days: int | None = None
+
+
+class ShareResponse(ApiResponse):
+    share_url: str | None = None
+    token: str | None = None
+
+
+class ProjectPermission(BaseModel):
+    project: str
+    user: str
+    role: Role
+    granted_by: str
+    granted_at: datetime
+
+
+class PermissionCreate(BaseModel):
+    project: str
+    username: str
+    role: Role
 
 
 class ProjectVersion(BaseModel):

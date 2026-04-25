@@ -4,24 +4,37 @@
   min-width: 230px;
   height: var(--header-height);
   border-bottom: 1px solid var(--secondary-foreground);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }
 
 @media only screen and (min-width: 1000px) {
   .header {
     padding-left: calc(15% + 16px);
+    padding-right: calc(15% + 16px);
   }
 }
 
 @media only screen and (max-width: 1000px) {
   .header {
     padding-left: 30px;
+    padding-right: 30px;
   }
 }
 
 @media only screen and (max-width: 300px) {
   .header {
     padding-left: 10px;
+    padding-right: 10px;
   }
+}
+
+.logoLink {
+  display: flex;
+  align-items: center;
+  text-decoration: none;
+  color: inherit;
 }
 
 img {
@@ -35,4 +48,74 @@ h1 {
   margin-left: 10px;
   font-size: 30px;
   font-weight: 00;
+}
+
+.nav {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.userInfo {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.username {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.5rem;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.badgeAdmin {
+  background-color: #fef2f2;
+  color: #dc2626;
+}
+
+.badgeEditor {
+  background-color: #fef3c7;
+  color: #d97706;
+}
+
+.badgeVisitor {
+  background-color: #dbeafe;
+  color: #2563eb;
+}
+
+.navLink,
+.loginLink {
+  padding: 0.5rem 1rem;
+  text-decoration: none;
+  color: var(--text-primary);
+  border-radius: 4px;
+  transition: background-color 0.2s;
+}
+
+.navLink:hover,
+.loginLink:hover {
+  background-color: var(--bg-secondary);
+}
+
+.logoutButton {
+  padding: 0.5rem 1rem;
+  background: none;
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.logoutButton:hover {
+  background-color: var(--bg-secondary);
+  border-color: var(--text-secondary);
 }
