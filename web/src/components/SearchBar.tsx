@@ -3,7 +3,7 @@ import StarIcon from '@mui/icons-material/Star';
 import StarBorderIcon from '@mui/icons-material/StarBorder';
 import { Divider, IconButton, InputBase, Paper, Tooltip } from '@mui/material';
 import React, { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useSearch } from '../data-providers/SearchProvider';
 
 
@@ -15,6 +15,7 @@ interface Props {
 export default function SearchBar(props: Props): React.JSX.Element {
   const [showFavourites, setShowFavourites] = useState(true);
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
 
   const { query, setQuery } = useSearch()
   const [searchQuery, setSearchQuery] = useState<string>(query)
@@ -28,6 +29,12 @@ export default function SearchBar(props: Props): React.JSX.Element {
       setSearchParams({q})
     } else {
       setSearchParams({})
+    }
+  }
+
+  const navigateToSearchPage = (q: string): void => {
+    if (q.trim()) {
+      navigate(`/search?q=${encodeURIComponent(q.trim())}`)
     }
   }
 
@@ -53,6 +60,12 @@ export default function SearchBar(props: Props): React.JSX.Element {
     updateSearch(e.target.value)
   }
 
+  const onSearchSubmit = (): void => {
+    if (searchQuery.trim()) {
+      navigateToSearchPage(searchQuery)
+    }
+  }
+
   return (
     <Paper
       component="form"
@@ -63,6 +76,10 @@ export default function SearchBar(props: Props): React.JSX.Element {
         maxWidth: 600,
         marginLeft: '16px',
       }}
+      onSubmit={(e): void => {
+        e.preventDefault()
+        onSearchSubmit()
+      }}
     >
       <InputBase
         sx={{ ml: 1, flex: 1 }}
@@ -70,15 +87,8 @@ export default function SearchBar(props: Props): React.JSX.Element {
         inputProps={{ 'aria-label': 'search docs' }}
         value={searchQuery}
         onChange={onSearch}
-        onKeyDown={(e): void => {
-          if (e.key === 'Enter') {
-            e.preventDefault()
-            setQuery(searchQuery)
-          }
-        }}
-
       />
-      <IconButton type="button" sx={{ p: '10px' }} aria-label="search">
+      <IconButton type="submit" sx={{ p: '10px' }} aria-label="search">
         <SearchIcon />
       </IconButton>
       <Divider sx={{ height: 28, m: 0.5 }} orientation="vertical" />
