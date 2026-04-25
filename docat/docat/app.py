@@ -65,11 +65,16 @@ DOCAT_STORAGE_PATH = Path(os.getenv("DOCAT_STORAGE_PATH", Path("/var/docat")))
 DOCAT_DB_PATH = DOCAT_STORAGE_PATH / DB_PATH
 DOCAT_UPLOAD_FOLDER = DOCAT_STORAGE_PATH / UPLOAD_FOLDER
 
+db: TinyDB | None = None
+
 logger = logging.getLogger(__name__)
 
 
 def get_db() -> TinyDB:
-    """Return the cached TinyDB instance."""
+    """Return the TinyDB instance. Use cached 'db' if available (for testing)."""
+    global db
+    if db is not None:
+        return db
     return TinyDB(DOCAT_DB_PATH)
 
 
@@ -228,12 +233,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 router = APIRouter()
+project_router = APIRouter()
 
 
 @router.get("/api/stats", response_model=Stats, status_code=status.HTTP_200_OK)
 def get_stats():
     if not DOCAT_UPLOAD_FOLDER.exists():
-        return Projects(projects=[])
+        return Stats(n_projects=0, n_versions=0, storage="0 B")
     return get_system_stats(DOCAT_UPLOAD_FOLDER)
 
 
@@ -259,7 +265,7 @@ def get_project(project, include_hidden: bool = False):
     return details
 
 
-@router.post("/api/{project}/icon", response_model=ApiResponse, status_code=status.HTTP_200_OK)
+@project_router.post("/api/{project}/icon", response_model=ApiResponse, status_code=status.HTTP_200_OK)
 def upload_icon(
     project: str,
     response: Response,
@@ -306,7 +312,7 @@ def upload_icon(
     return ApiResponse(message="Icon successfully uploaded")
 
 
-@router.post("/api/{project}/{version}/hide", response_model=ApiResponse, status_code=status.HTTP_200_OK)
+@project_router.post("/api/{project}/{version}/hide", response_model=ApiResponse, status_code=status.HTTP_200_OK)
 def hide_version(
     project: str,
     version: str,
@@ -348,7 +354,7 @@ def hide_version(
     return ApiResponse(message=f"Version {version} is now hidden")
 
 
-@router.post("/api/{project}/{version}/show", response_model=ApiResponse, status_code=status.HTTP_200_OK)
+@project_router.post("/api/{project}/{version}/show", response_model=ApiResponse, status_code=status.HTTP_200_OK)
 def show_version(
     project: str,
     version: str,
@@ -389,7 +395,7 @@ def show_version(
     return ApiResponse(message=f"Version {version} is now shown")
 
 
-@router.post("/api/{project}/{version}", response_model=ApiResponse, status_code=status.HTTP_201_CREATED)
+@project_router.post("/api/{project}/{version}", response_model=ApiResponse, status_code=status.HTTP_201_CREATED)
 def upload(
     project: str,
     version: str,
@@ -460,7 +466,7 @@ def upload(
     return ApiResponse(message="Documentation uploaded successfully")
 
 
-@router.put("/api/{project}/{version}/tags/{new_tag}", response_model=ApiResponse, status_code=status.HTTP_201_CREATED)
+@project_router.put("/api/{project}/{version}/tags/{new_tag}", response_model=ApiResponse, status_code=status.HTTP_201_CREATED)
 def tag(
     project: str,
     version: str,
@@ -495,7 +501,7 @@ def tag(
     return ApiResponse(message=f"Tag {new_tag} -> {version} successfully created")
 
 
-@router.get(
+@project_router.get(
     "/api/{project}/claim",
     response_model=ClaimResponse,
     status_code=status.HTTP_201_CREATED,
@@ -541,7 +547,7 @@ def claim(
     return ClaimResponse(message=f"Project {project} successfully claimed", token=token)
 
 
-@router.put("/api/{project}/rename/{new_project_name}", response_model=ApiResponse, status_code=status.HTTP_200_OK)
+@project_router.put("/api/{project}/rename/{new_project_name}", response_model=ApiResponse, status_code=status.HTTP_200_OK)
 def rename(
     project: str,
     new_project_name: str,
@@ -586,7 +592,7 @@ def rename(
     return ApiResponse(message=f"Successfully renamed project {project} to {new_project_name}")
 
 
-@router.delete("/api/{project}/{version}", response_model=ApiResponse, status_code=status.HTTP_200_OK)
+@project_router.delete("/api/{project}/{version}", response_model=ApiResponse, status_code=status.HTTP_200_OK)
 def delete(
     project: str,
     version: str,
@@ -617,7 +623,7 @@ def delete(
     return ApiResponse(message=f"Successfully deleted version '{version}'")
 
 
-@router.get(
+@project_router.get(
     "/api/{project}/{version}/files",
     response_model=FileListResponse,
     status_code=status.HTTP_200_OK,
@@ -1154,3 +1160,4 @@ if os.environ.get("DOCAT_SERVE_FILES"):
     app.mount("/doc", StaticFiles(directory=DOCAT_UPLOAD_FOLDER, html=True), name="docs")
 
 app.include_router(router)
+app.include_router(project_router)

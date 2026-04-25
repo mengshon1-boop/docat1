@@ -1,7 +1,7 @@
 import { useEffect, useState, JSX } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import {
-  History,
+  History as HistoryIcon,
   CompareArrows,
   ArrowBack,
   FileCopy,
@@ -177,7 +177,9 @@ export default function History(): JSX.Element {
               <ArrowBack />
             </IconButton>
             <Typography variant="h4" sx={{ display: 'flex', alignItems: 'center' }}>
-              <History sx={{ marginRight: 1 }} />
+              <Box component="span" sx={{ marginRight: 1 }}>
+                <HistoryIcon />
+              </Box>
               版本历史 - {project}
             </Typography>
           </Box>
@@ -185,7 +187,9 @@ export default function History(): JSX.Element {
           {error && (
             <Paper sx={{ padding: 3, marginBottom: 3, backgroundColor: '#fff2f0' }}>
               <Box sx={{ display: 'flex', alignItems: 'center' }}>
-                <ErrorOutlined color="error" sx={{ marginRight: 1 }} />
+                <Box component="span" sx={{ marginRight: 1 }}>
+                  <ErrorOutlined color="error" />
+                </Box>
                 <Typography color="error">{error}</Typography>
               </Box>
             </Paper>
