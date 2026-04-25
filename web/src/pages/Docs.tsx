@@ -7,6 +7,7 @@ import DocumentControlButtons from '../components/DocumentControlButtons'
 import IFrame from '../components/IFrame'
 import { useLocation, useParams, useSearchParams } from 'react-router-dom'
 import { useMessageBanner } from '../data-providers/MessageBannerProvider'
+import { buildBrowserUrl } from '../utils/urlUtils'
 
 export default function Docs(): JSX.Element {
   const params = useParams()
@@ -62,12 +63,14 @@ export default function Docs(): JSX.Element {
     })
   }, [project]);
 
-  const buildBrowserUrl = (project: string, version: string, page: string, hash: string, hideUi: boolean): string => {
-    return `/${project}/${version}/${page}${hideUi ? '?hide-ui' : ''}${hash}`
-  }
-
   const getShareUrl = (options: { useLatest: boolean, hideUi: boolean }): string => {
-    return buildBrowserUrl(project, options.useLatest ? 'latest' : displayVersion?.name ?? 'latest', pageRef.current, hashRef.current, options.hideUi)
+    return buildBrowserUrl(
+      project,
+      options.useLatest ? 'latest' : displayVersion?.name ?? 'latest',
+      pageRef.current,
+      hashRef.current,
+      options.hideUi
+    )
   }
 
   const updateUrl = (newProject: string, newVersion: string, hideUi: boolean): void => {

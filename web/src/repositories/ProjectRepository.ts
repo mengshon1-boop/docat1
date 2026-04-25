@@ -1,12 +1,74 @@
 import semver from 'semver'
 import type ProjectDetails from '../models/ProjectDetails'
+import type { CompareResponse, FileContentResponse, FileListResponse } from '../models/VersionDiff'
 import { type Project } from '../models/ProjectsResponse'
+
+export enum ProjectErrorType {
+  ProjectNotFound = 'ProjectNotFound',
+  NetworkError = 'NetworkError',
+  EmptyVersions = 'EmptyVersions',
+  VersionNotFound = 'VersionNotFound'
+}
+
+export class ProjectError extends Error {
+  type: ProjectErrorType
+  details?: string
+
+  constructor(type: ProjectErrorType, message: string, details?: string) {
+    super(message)
+    this.type = type
+    this.details = details
+    this.name = 'ProjectError'
+  }
+}
 
 const RESOURCE = 'doc'
 
+function parseDate(value: unknown): Date | null {
+  if (value == null) {
+    return null
+  }
+
+  if (value instanceof Date) {
+    return value
+  }
+
+  if (typeof value === 'number') {
+    const date = new Date(value)
+    if (!Number.isNaN(date.getTime())) {
+      return date
+    }
+    const dateFromSeconds = new Date(value * 1000)
+    if (!Number.isNaN(dateFromSeconds.getTime())) {
+      return dateFromSeconds
+    }
+    return null
+  }
+
+  if (typeof value === 'string') {
+    if (value === '') {
+      return null
+    }
+
+    const numberValue = Number(value)
+    if (!Number.isNaN(numberValue)) {
+      return parseDate(numberValue)
+    }
+
+    const date = new Date(value)
+    if (!Number.isNaN(date.getTime())) {
+      return date
+    }
+    return null
+  }
+
+  return null
+}
+
 function dateTimeReviver(key: string, value: unknown) {
   if (key === 'timestamp') {
-    return new Date(value as string)
+    const date = parseDate(value)
+    return date ?? value
   }
   return value
 }
@@ -25,13 +87,43 @@ function filterHiddenVersions(allProjects: Project[]): Project[] {
 /**
  * Returns a list of all versions of a project.
  * @param {string} projectName Name of the project
+ * @throws {ProjectError} When project is not found, network error occurs, or versions list is empty
  */
 async function getVersions(projectName: string): Promise<ProjectDetails[]> {
-  const res = await fetch(`/api/projects/${projectName}?include_hidden=true`)
+  let res: Response
+  try {
+    res = await fetch(`/api/projects/${projectName}?include_hidden=true`)
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Unknown network error'
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      'Failed to fetch project versions',
+      errorMsg
+    )
+  }
 
   if (!res.ok) {
-    console.error(((await res.json()) as { message: string }).message)
-    return []
+    if (res.status === 404) {
+      throw new ProjectError(
+        ProjectErrorType.ProjectNotFound,
+        `Project '${projectName}' does not exist`,
+        `Status: ${res.status}`
+      )
+    }
+
+    let errorMessage = 'Unknown error'
+    try {
+      const json = (await res.json()) as { message: string }
+      errorMessage = json.message
+    } catch {
+      // Ignore JSON parse error
+    }
+
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      `Failed to fetch project versions: ${res.status}`,
+      errorMessage
+    )
   }
 
   const json = (await res.json()) as {
@@ -189,8 +281,24 @@ async function deleteDoc(
 }
 
 /**
+ * Check if a version is considered a "latest" version
+ * A version is latest if:
+ * 1. Its name is exactly "latest"
+ * 2. Or it has a "latest" tag
+ * 
+ * @param version The version to check
+ * @returns True if it's a latest version, false otherwise
+ */
+function isLatestVersion(version: { name: string; tags?: string[] }): boolean {
+  return version.name === 'latest' || (version.tags ?? []).includes('latest')
+}
+
+/**
  * Compare two versions according to semantic version (semver library)
- * Will always consider the version latest as higher version
+ * Order of precedence:
+ * 1. "latest" versions (name is "latest" or has "latest" tag) come first
+ * 2. Semantic versions sorted in descending order (newest first)
+ * 3. Non-semantic versions sorted by string comparison
  *
  * @param {Object} versionA first version to compare
  * @param {string} versionA.name version name
@@ -204,22 +312,38 @@ function compareVersions(
   versionA: { name: string; tags?: string[] },
   versionB: { name: string; tags?: string[] }
 ): number {
-  if ((versionA.tags ?? []).includes('latest')) {
-    return 1
+  const isALatest = isLatestVersion(versionA)
+  const isBLatest = isLatestVersion(versionB)
+
+  if (isALatest && isBLatest) {
+    return 0
   }
 
-  if ((versionB.tags ?? []).includes('latest')) {
+  if (isALatest) {
     return -1
+  }
+
+  if (isBLatest) {
+    return 1
   }
 
   const semverA = semver.coerce(versionA.name)
   const semverB = semver.coerce(versionB.name)
 
-  if (semverA == null || semverB == null) {
+  if (semverA == null && semverB == null) {
     return versionA.name.localeCompare(versionB.name)
   }
 
-  return semver.compare(semverA, semverB)
+  if (semverA == null) {
+    return 1
+  }
+
+  if (semverB == null) {
+    return -1
+  }
+
+  const comparison = semver.compare(semverA, semverB)
+  return comparison === 0 ? 0 : -comparison
 }
 
 /**
@@ -244,6 +368,158 @@ function setFavorite(projectName: string, shouldBeFavorite: boolean): void {
   }
 }
 
+/**
+ * Get a list of all files in a specific version of a project.
+ * @param projectName Name of the project
+ * @param version Version name
+ * @returns File list response
+ */
+async function getVersionFiles(projectName: string, version: string): Promise<FileListResponse> {
+  let res: Response
+  try {
+    res = await fetch(`/api/${projectName}/${version}/files`)
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Unknown network error'
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      'Failed to fetch version files',
+      errorMsg
+    )
+  }
+
+  if (!res.ok) {
+    let errorMessage = 'Unknown error'
+    try {
+      const json = (await res.json()) as { message: string }
+      errorMessage = json.message
+    } catch {
+      // Ignore JSON parse error
+    }
+
+    if (res.status === 404) {
+      throw new ProjectError(
+        ProjectErrorType.VersionNotFound,
+        'Version not found',
+        errorMessage
+      )
+    }
+
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      `Failed to fetch version files: ${res.status}`,
+      errorMessage
+    )
+  }
+
+  const json = (await res.json()) as FileListResponse
+
+  json.files = json.files.map((file) => {
+    const parsedDate = parseDate(file.last_modified)
+    return {
+      ...file,
+      last_modified: parsedDate ?? new Date()
+    }
+  })
+
+  return json
+}
+
+/**
+ * Compare two versions of a project.
+ * @param projectName Name of the project
+ * @param versionOld Old version name
+ * @param versionNew New version name
+ * @returns Compare response
+ */
+async function compareVersions(projectName: string, versionOld: string, versionNew: string): Promise<CompareResponse> {
+  let res: Response
+  try {
+    res = await fetch(`/api/${projectName}/compare/${versionOld}/${versionNew}`)
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Unknown network error'
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      'Failed to compare versions',
+      errorMsg
+    )
+  }
+
+  if (!res.ok) {
+    let errorMessage = 'Unknown error'
+    try {
+      const json = (await res.json()) as { message: string }
+      errorMessage = json.message
+    } catch {
+      // Ignore JSON parse error
+    }
+
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      `Failed to compare versions: ${res.status}`,
+      errorMessage
+    )
+  }
+
+  const json = (await res.json()) as CompareResponse
+
+  json.files_modified = json.files_modified.map((fileDiff) => {
+    if (fileDiff.type === 'binary' && fileDiff.binary_diff) {
+      const parsedOld = parseDate(fileDiff.binary_diff.last_modified_old)
+      const parsedNew = parseDate(fileDiff.binary_diff.last_modified_new)
+      return {
+        ...fileDiff,
+        binary_diff: {
+          ...fileDiff.binary_diff,
+          last_modified_old: parsedOld ?? new Date(),
+          last_modified_new: parsedNew ?? new Date()
+        }
+      }
+    }
+    return fileDiff
+  })
+
+  return json
+}
+
+/**
+ * Get the content of a specific file in a version.
+ * @param projectName Name of the project
+ * @param version Version name
+ * @param filePath Path to the file
+ * @returns File content response
+ */
+async function getFileContent(projectName: string, version: string, filePath: string): Promise<FileContentResponse> {
+  let res: Response
+  try {
+    res = await fetch(`/api/${projectName}/${version}/file/${filePath}`)
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Unknown network error'
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      'Failed to fetch file content',
+      errorMsg
+    )
+  }
+
+  if (!res.ok) {
+    let errorMessage = 'Unknown error'
+    try {
+      const json = (await res.json()) as { message: string }
+      errorMessage = json.message
+    } catch {
+      // Ignore JSON parse error
+    }
+
+    throw new ProjectError(
+      ProjectErrorType.NetworkError,
+      `Failed to fetch file content: ${res.status}`,
+      errorMessage
+    )
+  }
+
+  return (await res.json()) as FileContentResponse
+}
+
 const exp = {
   getVersions,
   getLatestVersion,
@@ -255,7 +531,10 @@ const exp = {
   deleteDoc,
   compareVersions,
   isFavorite,
-  setFavorite
+  setFavorite,
+  getVersionFiles,
+  compareProjectVersions: compareVersions,
+  getFileContent
 }
 
 export default exp

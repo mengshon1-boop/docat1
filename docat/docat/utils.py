@@ -2,6 +2,7 @@
 docat utilities
 """
 
+import difflib
 import hashlib
 import os
 import shutil
@@ -10,11 +11,73 @@ from functools import cache
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
-from docat.models import Project, ProjectDetail, Projects, ProjectVersion, Stats
+from docat.models import (
+    BinaryFileDiff,
+    DiffSegment,
+    FileDiff,
+    FileInfo,
+    FileListResponse,
+    Project,
+    ProjectDetail,
+    Projects,
+    ProjectVersion,
+    Stats,
+    TextFileDiff,
+)
 
 NGINX_CONFIG_PATH = Path("/etc/nginx/locations.d")
 UPLOAD_FOLDER = "doc"
 DB_PATH = "db.json"
+
+
+def sanitize_path(base_path: Path, user_path: str) -> Path | None:
+    """
+    Sanitize a user-provided path to prevent path traversal attacks.
+    
+    Returns the resolved absolute path if it's within the base_path,
+    otherwise returns None.
+    """
+    try:
+        user_path_obj = Path(user_path)
+        
+        if user_path_obj.is_absolute():
+            return None
+        
+        if ".." in user_path_obj.parts:
+            return None
+        
+        if user_path.startswith("/") or user_path.startswith("\\"):
+            return None
+        
+        resolved_base = base_path.resolve()
+        resolved_path = (resolved_base / user_path).resolve()
+        
+        relative_path = resolved_path.relative_to(resolved_base)
+        
+        if ".." in str(relative_path):
+            return None
+        
+        return resolved_path
+    except (ValueError, RuntimeError):
+        return None
+
+
+def compute_file_hash(file_path: Path, algorithm: str = "sha256") -> str:
+    """
+    Compute the hash of a file using the specified algorithm.
+    
+    Defaults to SHA-256 for security, but can use other algorithms
+    like md5 for faster (but less secure) comparisons.
+    """
+    hash_func = hashlib.new(algorithm)
+    
+    try:
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(8192), b""):
+                hash_func.update(chunk)
+        return hash_func.hexdigest()
+    except Exception:
+        return ""
 
 
 def is_dir(self):
@@ -285,3 +348,204 @@ def get_project_details(upload_folder_path: Path, project_name: str, include_hid
             reverse=True,
         ),
     )
+
+
+def is_binary_file(file_path: Path) -> bool:
+    """
+    Check if a file is binary by looking for null bytes in the first 1024 bytes.
+    """
+    try:
+        with open(file_path, 'rb') as f:
+            chunk = f.read(1024)
+            if b'\x00' in chunk:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def get_file_list(version_path: Path) -> FileListResponse:
+    """
+    Get a list of all files in a version directory.
+    """
+    files: list[FileInfo] = []
+    
+    if not version_path.exists():
+        return FileListResponse(files=files)
+    
+    for root, dirs, filenames in os.walk(version_path):
+        for filename in filenames:
+            file_path = Path(root) / filename
+            if file_path.name == ".hidden":
+                continue
+            try:
+                stat = file_path.stat()
+                relative_path = str(file_path.relative_to(version_path)).replace('\\', '/')
+                files.append(FileInfo(
+                    path=relative_path,
+                    name=filename,
+                    size=stat.st_size,
+                    is_binary=is_binary_file(file_path),
+                    last_modified=datetime.fromtimestamp(stat.st_mtime),
+                ))
+            except Exception:
+                continue
+    
+    return FileListResponse(files=files)
+
+
+def read_text_file(file_path: Path) -> list[str]:
+    """
+    Read a text file and return its lines.
+    """
+    try:
+        with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+            return f.readlines()
+    except Exception:
+        return []
+
+
+def compute_text_diff(
+    path: str,
+    lines_old: list[str],
+    lines_new: list[str]
+) -> TextFileDiff:
+    """
+    Compute the difference between two text files.
+    """
+    segments: list[DiffSegment] = []
+    added_lines = 0
+    removed_lines = 0
+    
+    matcher = difflib.SequenceMatcher(None, lines_old, lines_new)
+    
+    line_num_old = 1
+    line_num_new = 1
+    
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == 'equal':
+            for i in range(i1, i2):
+                segments.append(DiffSegment(
+                    type='equal',
+                    content=lines_old[i],
+                    line_number_old=line_num_old,
+                    line_number_new=line_num_new,
+                ))
+                line_num_old += 1
+                line_num_new += 1
+        elif tag == 'delete':
+            for i in range(i1, i2):
+                segments.append(DiffSegment(
+                    type='delete',
+                    content=lines_old[i],
+                    line_number_old=line_num_old,
+                    line_number_new=None,
+                ))
+                line_num_old += 1
+                removed_lines += 1
+        elif tag == 'insert':
+            for j in range(j1, j2):
+                segments.append(DiffSegment(
+                    type='insert',
+                    content=lines_new[j],
+                    line_number_old=None,
+                    line_number_new=line_num_new,
+                ))
+                line_num_new += 1
+                added_lines += 1
+        elif tag == 'replace':
+            for i in range(i1, i2):
+                segments.append(DiffSegment(
+                    type='delete',
+                    content=lines_old[i],
+                    line_number_old=line_num_old,
+                    line_number_new=None,
+                ))
+                line_num_old += 1
+                removed_lines += 1
+            for j in range(j1, j2):
+                segments.append(DiffSegment(
+                    type='insert',
+                    content=lines_new[j],
+                    line_number_old=None,
+                    line_number_new=line_num_new,
+                ))
+                line_num_new += 1
+                added_lines += 1
+    
+    return TextFileDiff(
+        path=path,
+        segments=segments,
+        added_lines=added_lines,
+        removed_lines=removed_lines,
+    )
+
+
+def compare_versions(
+    version_old_path: Path,
+    version_new_path: Path,
+    version_old_name: str,
+    version_new_name: str
+) -> tuple[list[str], list[str], list[FileDiff], list[str]]:
+    """
+    Compare two versions and return the differences.
+    
+    Returns:
+        files_added, files_removed, files_modified, files_unchanged
+    """
+    files_old = get_file_list(version_old_path)
+    files_new = get_file_list(version_new_path)
+    
+    paths_old = {f.path for f in files_old.files}
+    paths_new = {f.path for f in files_new.files}
+    
+    files_added = list(paths_new - paths_old)
+    files_removed = list(paths_old - paths_new)
+    files_modified: list[FileDiff] = []
+    files_unchanged: list[str] = []
+    
+    for path in paths_old & paths_new:
+        file_old = next((f for f in files_old.files if f.path == path), None)
+        file_new = next((f for f in files_new.files if f.path == path), None)
+        
+        if file_old is None or file_new is None:
+            continue
+        
+        is_binary_old = file_old.is_binary
+        is_binary_new = file_new.is_binary
+        
+        if is_binary_old or is_binary_new:
+            hash_old = compute_file_hash(version_old_path / path)
+            hash_new = compute_file_hash(version_new_path / path)
+            
+            if hash_old == hash_new and hash_old != "":
+                files_unchanged.append(path)
+            else:
+                binary_diff = BinaryFileDiff(
+                    path=path,
+                    size_old=file_old.size,
+                    size_new=file_new.size,
+                    size_change=file_new.size - file_old.size,
+                    last_modified_old=file_old.last_modified,
+                    last_modified_new=file_new.last_modified,
+                )
+                files_modified.append(FileDiff(
+                    path=path,
+                    type='binary',
+                    binary_diff=binary_diff,
+                ))
+        else:
+            lines_old = read_text_file(version_old_path / path)
+            lines_new = read_text_file(version_new_path / path)
+            
+            if lines_old == lines_new:
+                files_unchanged.append(path)
+            else:
+                text_diff = compute_text_diff(path, lines_old, lines_new)
+                files_modified.append(FileDiff(
+                    path=path,
+                    type='text',
+                    text_diff=text_diff,
+                ))
+    
+    return files_added, files_removed, files_modified, files_unchanged
